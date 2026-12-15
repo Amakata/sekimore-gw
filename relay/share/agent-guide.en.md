@@ -150,13 +150,16 @@ sekimore github project list --board 2                        [project:read]  th
                                                               #   --repository Org/Repo --state open|closed|all --type issue|pr|draft
                                                               #   --since YYYY-MM-DD --sort updated: any of these reads the whole board
                                                               #   --json: every field by name, with state, labels, assignees, milestone
+                                                              #   --archived: archived items only; --include-archived: both. Each works
+                                                              #   with the filters, paging and --json; a line ends (archived)
 sekimore github project summary --board 2 [--milestone T]     [project:read]  counts by Status (--by <field>) and by assignee
-                                                              #   takes the same filters, e.g. --iteration current
+                                                              #   takes the same filters, e.g. --iteration current, and --archived
 sekimore github project fields --board 2                      [project:read]  the field and option ids that update-item takes
 sekimore github project add-item / update-item --board 2      [project:add_item] / [project:update_item]
                                                               #   an item add-item just added can be missing from project list
                                                               #   for a while (GitHub's lag; the relay caches nothing). The item
                                                               #   id add-item prints is the one to use
+sekimore github project archive / unarchive --board 2 --item-id I   [project:update_item]  archive an item, or put it back
 ```
 
 - Specify a board with `--board <number>`, in the same form as config.yml and the board URL (`github.com/users/<user>/projects/<n>`). If the project has only one board, that board is the default and you can omit the option. `--project-id PVT_…` is also accepted, but only the operator can run the command that prints that node ID, so you cannot look it up.

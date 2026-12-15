@@ -1082,7 +1082,28 @@ fn project_endpoints() -> Vec<(&'static str, ApiRequest)> {
                 ..base("PVT_elsewhere")
             },
         ),
+        (
+            "/project/archive",
+            ApiRequest {
+                item_id: "PVTI_1".into(),
+                ..base("PVT_elsewhere")
+            },
+        ),
+        (
+            "/project/unarchive",
+            ApiRequest {
+                item_id: "PVTI_1".into(),
+                ..base("PVT_elsewhere")
+            },
+        ),
         ("/project/list", base("PVT_elsewhere")),
+        (
+            "/project/list",
+            ApiRequest {
+                archived: "only".into(),
+                ..base("PVT_elsewhere")
+            },
+        ),
         ("/project/fields", base("PVT_elsewhere")),
     ]
 }
@@ -1144,6 +1165,27 @@ async fn a_declared_board_still_works() {
     };
     let (code, resp) = post(f.addr, "/project/list", Some(&f.token), &r).await;
     assert_eq!(code, 200, "{:?}", resp.error);
+}
+
+/// #890: `archived` takes `only` or `include`. Anything else, a near miss included, is refused
+/// before GitHub is asked, rather than read as the live board.
+#[tokio::test]
+async fn an_archived_state_the_gateway_does_not_know_is_refused() {
+    let f = start_api(project_case_a(&["project:read"]), BootstrapMode::Auto, true).await;
+    for bad in ["ONLY", "archived", "only,include", "all"] {
+        let r = ApiRequest {
+            project_id: TEST_BOARD.into(),
+            archived: bad.into(),
+            ..req("LibOrg/awesome-lib")
+        };
+        let (code, resp) = post(f.addr, "/project/list", Some(&f.token), &r).await;
+        assert_eq!(code, 400, "{bad}");
+        assert!(
+            resp.error.unwrap_or_default().contains("only or include"),
+            "{bad}"
+        );
+    }
+    assert!(recorded(&f.recorder).is_empty());
 }
 
 #[tokio::test]

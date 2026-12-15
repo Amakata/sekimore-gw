@@ -150,13 +150,16 @@ sekimore github project list --board 2                        [project:read]  �
                                                               #   --repository Org/Repo --state open|closed|all --type issue|pr|draft
                                                               #   --since YYYY-MM-DD --sort updated: どれもボード全体を読んで絞る
                                                               #   --json: 全フィールドを名前で。状態・ラベル・担当者・マイルストーンも
+                                                              #   --archived: アーカイブした項目だけ。--include-archived: 両方。
+                                                              #   絞り込み・ページ送り・--json と併用でき、行の末尾に (archived)
 sekimore github project summary --board 2 [--milestone T]     [project:read]  Status（--by <field>）ごと・担当者ごとの件数
-                                                              #   同じ絞り込みが使える。例: --iteration current
+                                                              #   同じ絞り込みが使える。例: --iteration current、--archived
 sekimore github project fields --board 2                      [project:read]  update-item に渡す field と option の id
 sekimore github project add-item / update-item --board 2      [project:add_item] / [project:update_item]
                                                               #   add-item で足したばかりのアイテムは、しばらく project list に
                                                               #   出ないことがある（GitHub 側の遅れ。関所は何もキャッシュしない）。
                                                               #   add-item が表示したアイテムの id を使う
+sekimore github project archive / unarchive --board 2 --item-id I   [project:update_item]  アイテムをアーカイブする・ボードに戻す
 ```
 
 - ボードは `--board <番号>` で指定します。書き方は config.yml やボードの URL（`github.com/users/<user>/projects/<n>`）と同じです。案件のボードが 1 枚だけなら、そのボードが既定になるので省略できます。`--project-id PVT_…` も受け付けますが、その node ID を出力するコマンドは運用者しか実行できないため、あなたは調べられません。

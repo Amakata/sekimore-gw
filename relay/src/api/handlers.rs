@@ -380,6 +380,8 @@ pub async fn dispatch(
         "/milestone/list" => milestone_list(ctx, req).await,
         "/project/add-item" => project_add_item(ctx, req).await,
         "/project/update-item" => project_update_item(ctx, req).await,
+        "/project/archive" => project_archive(ctx, req, "/project/archive").await,
+        "/project/unarchive" => project_archive(ctx, req, "/project/unarchive").await,
         "/project/list" => project_list(ctx, req).await,
         "/project/fields" => project_fields(ctx, req).await,
         "/pr/request-review" => pr_request_review(ctx, req).await,
@@ -1781,8 +1783,22 @@ async fn project_update_item(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiRe
     board_op(ctx, "/project/update-item", req, Action::UpdateItem).await
 }
 
+/// #890: archiving an item, and bringing it back, is a change to the item on the board, so it
+/// takes the key that sets its fields.
+async fn project_archive(
+    ctx: &ApiContext,
+    req: &ApiRequest,
+    op: &str,
+) -> Result<ApiResponse, ApiError> {
+    need(!req.item_id.is_empty(), "item_id is required")?;
+    board_op(ctx, op, req, Action::UpdateItem).await
+}
+
 async fn project_list(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let (auth, _) = project_scope(ctx, req, Resource::Project, Action::Read)?;
+    // #890: an `archived` this gateway cannot read would list the live board as if it were the
+    // archived one
+    crate::github::ItemStates::parse(&req.archived).map_err(ApiError::bad_request)?;
     let (resolved, r) = board_scope(ctx, req, &auth).await?;
     // #344: above GitHub's page size used to fall back to 20 without a word, which read as "the
     // board has 20 items". Said instead, with the ways to get more.

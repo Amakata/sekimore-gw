@@ -79,21 +79,29 @@ const MORE: &str = "(more on GitHub: --after ";
 /// A gateway from before #827: every answer is a first page, without `page` or the window's
 /// `offset`, whatever was asked.
 async fn older_gateway() -> SocketAddr {
+    fixed_gateway(serde_json::json!({"ok": true,
+        "message": "#1 [open] item 1 (alice, 0 comments)",
+        "raw": [{"number": 1, "title": "item 1", "updated_at": "2026-12-01T00:00:00Z"}],
+        "window": {"end": "oldest", "count": 30, "more": false}}))
+    .await
+}
+
+/// A gateway that answers every request with `body`.
+async fn fixed_gateway(body: serde_json::Value) -> SocketAddr {
     use http_body_util::Full;
     use hyper::service::service_fn;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let body = bytes::Bytes::from(body.to_string());
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let body = body.clone();
             tokio::spawn(async move {
-                let svc = service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
-                    let body = serde_json::json!({"ok": true,
-                        "message": "#1 [open] item 1 (alice, 0 comments)",
-                        "raw": [{"number": 1, "title": "item 1", "updated_at": "2026-12-01T00:00:00Z"}],
-                        "window": {"end": "oldest", "count": 30, "more": false}});
-                    Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
-                        bytes::Bytes::from(body.to_string()),
-                    )))
+                let svc = service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
+                    let body = body.clone();
+                    async move {
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(body)))
+                    }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
@@ -1099,4 +1107,410 @@ async fn comments_offset_reaches_the_middle_and_the_last_page() {
         .await;
         assert_eq!(code, 2);
     }
+}
+
+// ---- boards: archived items (#890) ----
+
+/// #890: boards whose every third item is archived (`PVT_mix<N>`), on both forges.
+async fn mixed_boards(sidecar: bool, grants: &[&str]) -> (ApiFixture, AgentCli) {
+    let f = start_api_on(
+        project(&["LibOrg/awesome-lib"], grants),
+        BootstrapMode::Auto,
+        true,
+        vec![
+            board(10, "PVT_mix0"),
+            board(11, "PVT_mix60"),
+            board(12, "PVT_mix90"),
+            board(13, "PVT_mix9"),
+        ],
+        None,
+        if sidecar {
+            Forge::Sidecar
+        } else {
+            Forge::BuiltIn
+        },
+    )
+    .await;
+    let cli = agent_cli(&f).await;
+    (f, cli)
+}
+
+/// The item numbers a `project list` printed, in order.
+fn board_numbers(out: &str) -> Vec<u64> {
+    out.lines()
+        .filter_map(|l| l.split_once('#')?.1.split(' ').next()?.parse().ok())
+        .collect()
+}
+
+/// The `archivedStates` each board read asked GitHub for; None where it did not ask.
+fn archived_states(rec: &Recorder) -> Vec<Option<serde_json::Value>> {
+    recorded(rec)
+        .into_iter()
+        .filter(|c| {
+            c.body
+                .get("query")
+                .and_then(|q| q.as_str())
+                .is_some_and(|q| q.contains("items(first:$first,after:$after"))
+        })
+        .map(|c| c.body.pointer("/variables/archived").cloned())
+        .collect()
+}
+
+/// #890: `--archived` over none, exactly one page, more pages and the last page; each page one
+/// request that asks GitHub for the archived items, and every line marked.
+#[tokio::test]
+async fn archived_items_of_none_one_page_more_and_the_last() {
+    for sidecar in forges() {
+        let (f, cli) = mixed_boards(sidecar, &["project:read"]).await;
+        let repo = "LibOrg/awesome-lib";
+        fn list<'a>(args: &[&'a str]) -> Vec<&'a str> {
+            let mut all = vec!["project", "list"];
+            all.extend_from_slice(args);
+            all
+        }
+
+        for flag in ["--archived", "--include-archived"] {
+            let (code, out, err) = run(&cli, repo, &list(&["--board", "10", flag])).await;
+            assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""), "{flag}");
+        }
+
+        // 60 items, 20 of them archived: exactly one page of the default 20
+        let (code, out, err) = run(&cli, repo, &list(&["--board", "11", "--archived"])).await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            board_numbers(&out),
+            (1..=20).map(|k| k * 3).collect::<Vec<u64>>()
+        );
+        assert!(out.lines().all(|l| l.ends_with(" (archived)")), "{out}");
+        assert!(err.is_empty(), "{err}");
+
+        // 90 items, 30 archived: a page, the line naming the next, then the last
+        let (code, out, err) = run(&cli, repo, &list(&["--board", "12", "--archived"])).await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out.lines().count(), 20);
+        assert!(
+            err.contains("20 of 30 items shown; the next page: --after I_20"),
+            "{err}"
+        );
+        let (code, out, err) = run(
+            &cli,
+            repo,
+            &list(&["--board", "12", "--archived", "--after", "I_20"]),
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            board_numbers(&out),
+            (21..=30).map(|k| k * 3).collect::<Vec<u64>>()
+        );
+        assert!(err.is_empty(), "{err}");
+
+        let (code, out, err) =
+            run(&cli, repo, &list(&["--board", "12", "--archived", "--all"])).await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out.lines().count(), 30);
+        assert!(err.is_empty(), "{err}");
+
+        // every read asked for the archived items, and nothing else did
+        let asked = archived_states(&f.recorder);
+        assert_eq!(asked.len(), 2 + 1 + 2 + 1);
+        assert_eq!(
+            asked[1],
+            Some(serde_json::json!(["ARCHIVED", "NOT_ARCHIVED"]))
+        );
+        assert!(
+            asked
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 1)
+                .all(|(_, a)| a == &Some(serde_json::json!(["ARCHIVED"]))),
+            "{asked:?}"
+        );
+    }
+}
+
+/// #890: archived and live items in one listing, paged by one cursor, filtered, as JSON, and
+/// counted; the live listing stays what it was.
+#[tokio::test]
+async fn archived_and_live_items_mixed() {
+    for sidecar in forges() {
+        let (f, cli) = mixed_boards(sidecar, &["project:read"]).await;
+        let repo = "LibOrg/awesome-lib";
+
+        // without a flag: the items on the board, their lines unmarked, GitHub asked as before
+        let (code, out, err) = run(&cli, repo, &["project", "list", "--board", "13"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(board_numbers(&out), [1, 2, 4, 5, 7, 8]);
+        assert!(!out.contains("archived"), "{out}");
+        assert_eq!(
+            out.lines().next(),
+            Some("LibOrg/awesome-lib#1 PVTI_big1  Status: Todo  item 1")
+        );
+        assert_eq!(archived_states(&f.recorder), [None]);
+        let live_query = recorded(&f.recorder)
+            .into_iter()
+            .find_map(|c| c.body.get("query")?.as_str().map(str::to_string))
+            .unwrap();
+        assert!(!live_query.contains("isArchived"), "{live_query}");
+
+        // both, a page of 6 and then the rest: only the archived lines are marked
+        let (code, out, err) = run(
+            &cli,
+            repo,
+            &[
+                "project",
+                "list",
+                "--board",
+                "13",
+                "--include-archived",
+                "--first",
+                "6",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(board_numbers(&out), [1, 2, 3, 4, 5, 6]);
+        let marked: Vec<u64> = board_numbers(
+            &out.lines()
+                .filter(|l| l.ends_with(" (archived)"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        assert_eq!(marked, [3, 6]);
+        assert!(
+            err.contains("6 of 9 items shown; the next page: --after I_6"),
+            "{err}"
+        );
+        let (code, out, err) = run(
+            &cli,
+            repo,
+            &[
+                "project",
+                "list",
+                "--board",
+                "13",
+                "--include-archived",
+                "--after",
+                "I_6",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(board_numbers(&out), [7, 8, 9]);
+        assert!(
+            out.lines().last().unwrap().ends_with(" (archived)"),
+            "{out}"
+        );
+        assert!(err.is_empty(), "{err}");
+
+        // with a filter: the whole board of both, narrowed
+        let (code, out, err) = run(
+            &cli,
+            repo,
+            &[
+                "project",
+                "list",
+                "--board",
+                "13",
+                "--include-archived",
+                "--status",
+                "Done",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(board_numbers(&out), [2, 4, 6, 8]);
+        assert!(
+            out.contains("#6 PVTI_big6  Status: Done  item 6 (archived)\n"),
+            "{out}"
+        );
+
+        // --json says which is which, live items included
+        let (code, out, err) = run(
+            &cli,
+            repo,
+            &[
+                "project",
+                "list",
+                "--board",
+                "13",
+                "--include-archived",
+                "--all",
+                "--json",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        let items: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        let archived: Vec<u64> = items
+            .iter()
+            .filter(|i| i["archived"] == true)
+            .map(|i| i["number"].as_u64().unwrap())
+            .collect();
+        assert_eq!(items.len(), 9);
+        assert_eq!(archived, [3, 6, 9]);
+        assert!(items.iter().all(|i| i["archived"].is_boolean()), "{out}");
+
+        let (code, out, err) = run(
+            &cli,
+            repo,
+            &["project", "list", "--board", "13", "--archived", "--json"],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        let items: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().all(|i| i["archived"] == true), "{out}");
+
+        // summary counts what it is asked to
+        let (code, out, err) = run(
+            &cli,
+            repo,
+            &["project", "summary", "--board", "13", "--archived"],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.starts_with("3 items\nby Status: Todo 2, Done 1\n"),
+            "{out}"
+        );
+
+        // one or the other
+        let (code, _, err) = run(
+            &cli,
+            repo,
+            &[
+                "project",
+                "list",
+                "--board",
+                "13",
+                "--archived",
+                "--include-archived",
+            ],
+        )
+        .await;
+        assert_eq!(code, 2, "{err}");
+    }
+}
+
+/// #890: `project archive` / `unarchive` under `project:update_item`, and refused without it.
+#[tokio::test]
+async fn archive_and_unarchive_take_update_item() {
+    for sidecar in forges() {
+        let (f, cli) = mixed_boards(sidecar, &["project:read", "project:update_item"]).await;
+        let repo = "LibOrg/awesome-lib";
+        for (cmd, mutation) in [
+            ("archive", "archiveProjectV2Item"),
+            ("unarchive", "unarchiveProjectV2Item"),
+        ] {
+            let (code, out, err) = run(
+                &cli,
+                repo,
+                &["project", cmd, "--board", "13", "--item-id", "PVTI_big3"],
+            )
+            .await;
+            assert_eq!(code, 0, "{err}");
+            assert_eq!(out, format!("{cmd}d PVTI_big3\n"));
+            let sent = recorded(&f.recorder)
+                .into_iter()
+                .rev()
+                .find(|c| {
+                    c.body
+                        .get("query")
+                        .and_then(|q| q.as_str())
+                        .is_some_and(|q| q.contains("mutation"))
+                })
+                .unwrap();
+            let q = sent.body["query"].as_str().unwrap();
+            assert!(q.contains(&format!(" {mutation}(input:")), "{q}");
+            assert_eq!(sent.body["variables"]["item"], "PVTI_big3");
+            assert_eq!(sent.body["variables"]["project"], "PVT_mix9");
+        }
+        // the audit says which item on which board, not only the repository of the call
+        let audit = std::fs::read_to_string(&f.audit_path).unwrap();
+        for cmd in ["archive", "unarchive"] {
+            let line = audit
+                .lines()
+                .find(|l| l.contains("\"api_ok\"") && l.contains(&format!("/project/{cmd}\"")))
+                .unwrap_or_else(|| panic!("{audit}"));
+            assert!(line.contains("\"item_id\":\"PVTI_big3\""), "{line}");
+            assert!(line.contains("\"board\":\"13\""), "{line}");
+        }
+
+        let (f, cli) = mixed_boards(sidecar, &["project:read"]).await;
+        let (code, out, err) = run(
+            &cli,
+            repo,
+            &[
+                "project",
+                "archive",
+                "--board",
+                "13",
+                "--item-id",
+                "PVTI_big3",
+            ],
+        )
+        .await;
+        assert_eq!(code, 1, "{out}");
+        assert!(err.contains("project:update_item"), "{err}");
+        assert!(
+            !recorded(&f.recorder).iter().any(|c| c
+                .body
+                .get("query")
+                .and_then(|q| q.as_str())
+                .is_some_and(|q| q.contains("mutation"))),
+            "nothing reached GitHub"
+        );
+        let audit = std::fs::read_to_string(&f.audit_path).unwrap();
+        let line = audit
+            .lines()
+            .find(|l| l.contains("\"api_error\"") && l.contains("/project/archive\""))
+            .unwrap_or_else(|| panic!("{audit}"));
+        assert!(line.contains("\"item_id\":\"PVTI_big3\""), "{line}");
+    }
+}
+
+/// #890: a gateway before #890 ignores `archived` and lists the live board; its items say
+/// nothing of being archived, so `--archived` is refused rather than shown that board.
+#[tokio::test]
+async fn archived_from_an_older_gateway_is_refused() {
+    let (_f, cli) = start(&["LibOrg/awesome-lib"], &["project:read"], false).await;
+    let old = fixed_gateway(
+        serde_json::json!({"ok": true, "raw": {"data": {"node": {"title": "B",
+        "items": {"totalCount": 1, "pageInfo": {"hasNextPage": false, "endCursor": "C"},
+            "nodes": [{"id": "PVTI_1", "type": "ISSUE", "updatedAt": "2026-12-01T00:00:00Z",
+                "content": {"number": 1, "title": "live", "updatedAt": "2026-12-01T00:00:00Z"},
+                "fieldValues": {"nodes": []}}]}}}}}),
+    )
+    .await;
+    std::fs::write(
+        &cli.env_file,
+        format!(
+            "SEKIMORE_ENDPOINT=http://{old}\nSEKIMORE_TOKEN=t\nSEKIMORE_TOKEN_EXPIRES=2999-01-01T00:00:00Z\n"
+        ),
+    )
+    .unwrap();
+    let repo = "LibOrg/awesome-lib";
+    for args in [
+        &["project", "list", "--board", "2", "--archived"][..],
+        &[
+            "project",
+            "list",
+            "--board",
+            "2",
+            "--include-archived",
+            "--all",
+        ][..],
+        &["project", "list", "--board", "2", "--archived", "--json"][..],
+        &["project", "summary", "--board", "2", "--archived"][..],
+    ] {
+        let (code, out, err) = run(&cli, repo, args).await;
+        assert_eq!(code, 1, "{args:?}: {out}");
+        assert!(err.contains("needs sekimore-gw 0.3.4"), "{err}");
+        assert!(out.is_empty(), "{out}");
+    }
+    // without the flags, the board is what it is
+    let (code, out, _) = run(&cli, repo, &["project", "list", "--board", "2"]).await;
+    assert_eq!(code, 0);
+    assert!(out.contains("#1 PVTI_1  live"), "{out}");
 }

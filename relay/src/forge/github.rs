@@ -174,6 +174,8 @@ impl ForgeRelay for GitHubRelay {
             "/milestone/list" => milestone_list(gh, g, req).await,
             "/project/add-item" => project_add_item(gh, g, req, resolved).await,
             "/project/update-item" => project_update_item(gh, g, req, resolved).await,
+            "/project/archive" => project_archive(gh, g, req, resolved, true).await,
+            "/project/unarchive" => project_archive(gh, g, req, resolved, false).await,
             "/project/list" => project_list(gh, g, req, resolved).await,
             "/project/fields" => project_fields(gh, g, req, resolved).await,
             "/search/issues" => search_issues(gh, g, req, resolved).await,
@@ -1652,6 +1654,25 @@ async fn project_update_item(
     Ok(ApiResponse::default())
 }
 
+/// #890: `project archive` / `project unarchive`.
+async fn project_archive(
+    gh: &GitHub,
+    g: &Grant,
+    req: &ApiRequest,
+    r: &Resolved,
+    archive: bool,
+) -> Result<ApiResponse, ApiError> {
+    let item = gh
+        .archive_project_item(g, &r.board_id, &req.item_id, archive)
+        .await?;
+    let done = if archive { "archived" } else { "unarchived" };
+    Ok(ApiResponse {
+        message: Some(format!("{done} {item}")),
+        item_id: Some(item),
+        ..ApiResponse::ok()
+    })
+}
+
 async fn project_list(
     gh: &GitHub,
     g: &Grant,
@@ -1665,7 +1686,10 @@ async fn project_list(
         req.first.min(100)
     };
     let after = (!req.after.trim().is_empty()).then(|| req.after.trim());
-    let raw = gh.list_project_items(g, &r.board_id, first, after).await?;
+    let states = crate::github::ItemStates::parse(&req.archived).map_err(|e| bad(&e))?;
+    let raw = gh
+        .list_project_items(g, &r.board_id, first, after, states)
+        .await?;
     Ok(ApiResponse {
         raw: Some(raw),
         ..Default::default()

@@ -511,6 +511,18 @@ pub async fn handle(
     if !apireq.parent_issue.is_empty() {
         target.push(("parent_issue", &apireq.parent_issue));
     }
+    // #890: a board item is named by its node id and its board, never by `repo`: without them the
+    // line of an add-item, update-item, archive or unarchive does not say what was changed
+    let board = apireq.board.map(|b| b.to_string()).unwrap_or_default();
+    for (key, value) in [
+        ("board", board.as_str()),
+        ("project_id", apireq.project_id.as_str()),
+        ("item_id", apireq.item_id.as_str()),
+    ] {
+        if !value.is_empty() {
+            target.push((key, value));
+        }
+    }
     match handlers::dispatch(&ctx, &path, &apireq, &rec).await {
         Ok(mut resp) => {
             resp.ok = true;

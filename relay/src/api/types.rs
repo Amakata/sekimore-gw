@@ -182,6 +182,10 @@ pub struct ApiRequest {
     /// with the cursor it printed
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub after: String,
+    /// #890: `project list` of archived items: `only` (`--archived`) or `include`
+    /// (`--include-archived`); empty for the items on the board
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub archived: String,
     /// #652: a milestone by title — the filter of `issue list` / `pr list` (`none` for items
     /// without one), and what `issue milestone` sets
     #[serde(default, skip_serializing_if = "String::is_empty")]

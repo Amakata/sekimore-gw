@@ -35,6 +35,33 @@ fn apply_filters(req: &mut ApiRequest, f: ListFilters) {
 const OLDER_BOARD: &str =
     "the gateway predates the board filters, --sort, --json and summary; it needs sekimore-gw 0.3.2 or later";
 
+/// #890: a gateway or a forge relay sidecar before #890 drops `archived` and lists the board's live
+/// items, which would read as the archived ones.
+const OLDER_ARCHIVED: &str =
+    "the gateway or its forge relay predates --archived and --include-archived; it needs sekimore-gw 0.3.4 or later";
+
+/// #890: `archived` of the request, from `--archived` / `--include-archived`. Not a filter: GitHub
+/// lists the archived items only when asked, so it is asked, a page at a time like the live ones.
+fn archived_mode(b: &BoardFlags) -> &'static str {
+    if b.archived {
+        "only"
+    } else if b.include_archived {
+        "include"
+    } else {
+        ""
+    }
+}
+
+/// #890: refuse an answer to `--archived` / `--include-archived` that does not say which items
+/// are archived: it came from a gateway that listed the live board instead.
+fn check_archived(req: &ApiRequest, resp: &ApiResponse) -> anyhow::Result<()> {
+    let raw = resp.raw.as_ref().unwrap_or(&Value::Null);
+    if !req.archived.is_empty() && board::predates_890(raw) {
+        return Err(anyhow!(OLDER_ARCHIVED));
+    }
+    Ok(())
+}
+
 /// #652: the board flags as a filter, refusing what cannot be one before anything is read.
 fn board_filter(b: BoardFlags) -> anyhow::Result<board::BoardFilter> {
     let since = match b.since {
@@ -812,6 +839,21 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     );
                     leaf
                 }
+                ProjectCmd::Archive {
+                    board,
+                    project_id,
+                    item_id,
+                }
+                | ProjectCmd::Unarchive {
+                    board,
+                    project_id,
+                    item_id,
+                } => {
+                    req.board = board;
+                    req.project_id = project_id.unwrap_or_default();
+                    req.item_id = item_id;
+                    leaf
+                }
                 ProjectCmd::List {
                     board,
                     project_id,
@@ -827,6 +869,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     req.first = first;
                     req.after = after.unwrap_or_default();
                     req.all = all;
+                    req.archived = archived_mode(&filters).to_string();
                     let f = board_filter(*filters)?;
                     let sorted = sort.is_some();
                     // Narrowing or ordering a page would say something false about the board,
@@ -840,6 +883,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                                 return Ok(1);
                             }
                         };
+                        check_archived(&req, &resp)?;
                         if f.is_empty() && !sorted && !json {
                             print_project_items(&resp);
                         } else {
@@ -847,7 +891,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                         }
                         return Ok(0);
                     }
-                    if f.is_empty() && !sorted && !json {
+                    if f.is_empty() && !sorted && !json && req.archived.is_empty() {
                         // What 0.3.1 did, with the tail #652 appends to a line
                         leaf
                     } else {
@@ -856,7 +900,12 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                             eprintln!("{NAME}: denied: {}", resp.error.unwrap_or_default());
                             return Ok(1);
                         }
-                        print_board(&resp, &f, sorted, json, true)?;
+                        check_archived(&req, &resp)?;
+                        if f.is_empty() && !sorted && !json {
+                            print_project_items(&resp);
+                        } else {
+                            print_board(&resp, &f, sorted, json, true)?;
+                        }
                         return Ok(0);
                     }
                 }
@@ -868,6 +917,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                 } => {
                     req.board = board;
                     req.project_id = project_id.unwrap_or_default();
+                    req.archived = archived_mode(&filters).to_string();
                     let f = board_filter(*filters)?;
                     let resp = match read_board(&client, leaf, &mut req).await? {
                         Ok(r) => r,
@@ -876,6 +926,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                             return Ok(1);
                         }
                     };
+                    check_archived(&req, &resp)?;
                     let raw = resp.raw.unwrap_or_default();
                     if board::predates_652(&raw) {
                         eprintln!("{NAME}: {OLDER_BOARD}");

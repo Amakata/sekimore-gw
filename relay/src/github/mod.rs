@@ -87,6 +87,89 @@ pub enum CommentWindow {
     Skip { offset: u32, count: u32 },
 }
 
+/// #890: which items of a board `project list` reads, by their archived state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ItemStates {
+    /// The items on the board: what GitHub lists when not asked otherwise
+    #[default]
+    Live,
+    /// `--archived`: the archived items only
+    Archived,
+    /// `--include-archived`: both, in one listing with one cursor
+    Both,
+}
+
+impl ItemStates {
+    /// The request's `archived`: empty, `only` or `include`. Anything else is refused, rather
+    /// than read as the live board.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "" => Ok(Self::Live),
+            "only" => Ok(Self::Archived),
+            "include" => Ok(Self::Both),
+            other => Err(format!("archived takes only or include, not {other:?}")),
+        }
+    }
+
+    /// The `archivedStates` argument of `ProjectV2.items`; None for the live board, which is
+    /// GitHub's default and is asked without the argument.
+    fn archived_states(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Live => None,
+            Self::Archived => Some(&["ARCHIVED"]),
+            Self::Both => Some(&["ARCHIVED", "NOT_ARCHIVED"]),
+        }
+    }
+}
+
+/// The query of one page of a board's items: see [`GitHub::list_project_items`].
+const PROJECT_ITEMS_QUERY: &str = r#"
+query($project:ID!,$first:Int!,$after:String,$fields:Int!){
+  node(id:$project){ ... on ProjectV2 { title
+    items(first:$first,after:$after){ totalCount pageInfo{ hasNextPage endCursor } nodes{
+      id type updatedAt
+      content{
+        ... on Issue       { number title repository{ nameWithOwner } issueState: state updatedAt
+                             assignees(first:100){ nodes{ login } } milestone{ title } labels(first:100){ nodes{ name } } }
+        ... on PullRequest { number title repository{ nameWithOwner } prState: state updatedAt
+                             assignees(first:100){ nodes{ login } } milestone{ title } labels(first:100){ nodes{ name } } }
+        ... on DraftIssue  { draftTitle: title updatedAt assignees(first:100){ nodes{ login } } }
+      }
+      fieldValues(first:$fields){ nodes{
+        __typename
+        ... on ProjectV2ItemFieldSingleSelectValue { name   field{ ... on ProjectV2FieldCommon { name } } }
+        ... on ProjectV2ItemFieldTextValue         { text   field{ ... on ProjectV2FieldCommon { name } } }
+        ... on ProjectV2ItemFieldNumberValue       { number field{ ... on ProjectV2FieldCommon { name } } }
+        ... on ProjectV2ItemFieldDateValue         { date   field{ ... on ProjectV2FieldCommon { name } } }
+        ... on ProjectV2ItemFieldIterationValue    { title startDate duration field{ ... on ProjectV2FieldCommon { name } } }
+      } }
+    } }
+  } }
+}"#;
+
+/// #890: the board's item query, asking for the items `$archived` names and whether each is
+/// archived. Built from the live query so the two cannot drift apart; each piece is checked to
+/// have landed, since a `replacen` that finds nothing would send the live query unnoticed.
+fn archived_items_query(live: &str) -> String {
+    let mut q = live.to_string();
+    for (from, to) in [
+        (
+            "$fields:Int!)",
+            "$fields:Int!,$archived:[ProjectV2ItemArchivedState!])",
+        ),
+        (
+            "items(first:$first,after:$after)",
+            "items(first:$first,after:$after,archivedStates:$archived)",
+        ),
+        ("id type updatedAt\n", "id type updatedAt isArchived\n"),
+    ] {
+        let next = q.replacen(from, to, 1);
+        debug_assert_ne!(next, q, "{from:?} is not in the board's item query");
+        q = next;
+    }
+    q
+}
+
 /// 0.2.59: review conversations read per `reviewThreads` query. GitHub's own maximum for the
 /// connection, and not derived from a caller's comment limit: the two count different things.
 const THREADS_PER_PAGE: u32 = 100;
@@ -2638,12 +2721,16 @@ impl GitHub {
     /// #652: and its state, assignees, milestone, labels and update time, and each iteration
     /// value, for the board filters. A draft's title comes as `draftTitle`: under `title` it
     /// would change the line 0.3.1 printed for a draft, which has none.
+    /// #890: `states` picks live items (GitHub's default), archived ones, or both, and then each
+    /// item says which it is (`isArchived`). The live listing sends the query 0.3.2 sent, with
+    /// neither, so it asks nothing a GitHub without them (an older GHE) would refuse.
     pub async fn list_project_items(
         &self,
         auth: &Grant,
         project_id: &str,
         first: u32,
         after: Option<&str>,
+        states: ItemStates,
     ) -> Result<Value, GhError> {
         auth.ensure(Resource::Project, Action::Read)?;
         /// Field values fetched per item. #827: GitHub's most for a connection, and past the
@@ -2651,34 +2738,39 @@ impl GitHub {
         /// The labels (at most 100 on an issue) and assignees (at most 10) are asked for the
         /// same way.
         const FIELDS_PER_ITEM: u32 = 100;
-        const Q: &str = r#"
-query($project:ID!,$first:Int!,$after:String,$fields:Int!){
-  node(id:$project){ ... on ProjectV2 { title
-    items(first:$first,after:$after){ totalCount pageInfo{ hasNextPage endCursor } nodes{
-      id type updatedAt
-      content{
-        ... on Issue       { number title repository{ nameWithOwner } issueState: state updatedAt
-                             assignees(first:100){ nodes{ login } } milestone{ title } labels(first:100){ nodes{ name } } }
-        ... on PullRequest { number title repository{ nameWithOwner } prState: state updatedAt
-                             assignees(first:100){ nodes{ login } } milestone{ title } labels(first:100){ nodes{ name } } }
-        ... on DraftIssue  { draftTitle: title updatedAt assignees(first:100){ nodes{ login } } }
-      }
-      fieldValues(first:$fields){ nodes{
-        __typename
-        ... on ProjectV2ItemFieldSingleSelectValue { name   field{ ... on ProjectV2FieldCommon { name } } }
-        ... on ProjectV2ItemFieldTextValue         { text   field{ ... on ProjectV2FieldCommon { name } } }
-        ... on ProjectV2ItemFieldNumberValue       { number field{ ... on ProjectV2FieldCommon { name } } }
-        ... on ProjectV2ItemFieldDateValue         { date   field{ ... on ProjectV2FieldCommon { name } } }
-        ... on ProjectV2ItemFieldIterationValue    { title startDate duration field{ ... on ProjectV2FieldCommon { name } } }
-      } }
-    } }
-  } }
-}"#;
-        self.graphql(
-            Q,
-            json!({"project": project_id, "first": first, "after": after, "fields": FIELDS_PER_ITEM}),
-        )
-        .await
+        let mut vars = json!({"project": project_id, "first": first, "after": after, "fields": FIELDS_PER_ITEM});
+        let Some(wanted) = states.archived_states() else {
+            return self.graphql(PROJECT_ITEMS_QUERY, vars).await;
+        };
+        vars["archived"] = json!(wanted);
+        self.graphql(&archived_items_query(PROJECT_ITEMS_QUERY), vars)
+            .await
+    }
+
+    /// #890: archive an item on a board, or bring it back. GitHub keeps an archived item with its
+    /// field values; `project list --archived` lists it. Answers the item's id.
+    pub async fn archive_project_item(
+        &self,
+        auth: &Grant,
+        project_id: &str,
+        item_id: &str,
+        archive: bool,
+    ) -> Result<String, GhError> {
+        auth.ensure(Resource::Project, Action::UpdateItem)?;
+        const ARCHIVE: &str = "mutation($project:ID!,$item:ID!){ archiveProjectV2Item(input:{projectId:$project,itemId:$item}){ item{ id } } }";
+        const UNARCHIVE: &str = "mutation($project:ID!,$item:ID!){ unarchiveProjectV2Item(input:{projectId:$project,itemId:$item}){ item{ id } } }";
+        let (q, key) = if archive {
+            (ARCHIVE, "archiveProjectV2Item")
+        } else {
+            (UNARCHIVE, "unarchiveProjectV2Item")
+        };
+        let out = self
+            .graphql(q, json!({"project": project_id, "item": item_id}))
+            .await?;
+        out.pointer(&format!("/data/{key}/item/id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| GhError::Graphql("no item id in response".into()))
     }
 
     /// 0.2.7: the fields of a project board, with the option ids of every single-select.
@@ -5068,6 +5160,25 @@ impl CallLog for Audit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #890: the archived listing asks for the archived state in all three places GitHub needs,
+    /// and the live one in none of them.
+    #[test]
+    fn the_archived_item_query_has_its_argument_declaration_and_field() {
+        let q = archived_items_query(PROJECT_ITEMS_QUERY);
+        assert!(
+            q.contains("items(first:$first,after:$after,archivedStates:$archived)"),
+            "{q}"
+        );
+        assert!(
+            q.contains("$fields:Int!,$archived:[ProjectV2ItemArchivedState!])"),
+            "{q}"
+        );
+        assert!(q.contains("id type updatedAt isArchived\n"), "{q}");
+        for piece in ["archivedStates", "$archived", "isArchived"] {
+            assert!(!PROJECT_ITEMS_QUERY.contains(piece), "{piece}");
+        }
+    }
     use crate::policy::{Mode, Project};
 
     fn gh() -> GitHub {
