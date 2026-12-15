@@ -27,6 +27,7 @@ Data Center; the agent's commands are the same for both.
      sidecars:
        confluence:
          plugin: confluence                       # socket and resources: the plugin's own (#743)
+         # optional: true                     # 0.3.4+: only some people use it (docs/sidecar-protocol.md)
          host: example.atlassian.net
          deployment: cloud                 # or datacenter
          # attachment_max: 20971520        # the largest attachment returned, bytes (20 MiB)

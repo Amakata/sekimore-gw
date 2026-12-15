@@ -328,6 +328,7 @@ relay:
     notes:
       socket: /run/sekimore-sidecars/notes.sock   # absolute, on the shared volume
       resources: [notes]                          # what its describe may claim
+      # optional: true                            # 0.3.4+: only some people use it (below)
       credentials:                                # optional; sent with each call
         api_key: "{notes/api_key}"                # a reference, never the value
   project:
@@ -342,6 +343,17 @@ relay:
   ```
 
   A value written in `config.yml` is refused: the file is in the worktree, readable from dev.
+- 0.3.4+ (#894): `optional: true` for a sidecar only some people on the project use. For a
+  credential only optional sidecars name:
+  - `sgw login` asks for it after the required values; an empty answer skips it. Without a
+    terminal it says so in one line and goes on.
+  - `sgw check` says `not set up` and what sets it, as a warning: the sidecar is not asked, and the
+    exit status is unchanged.
+  - A call to the sidecar is refused before the sidecar hears of it: `the notes sidecar is not set
+    up: it is optional, and {notes/api_key} is not set for this person; … sgw var set notes/api_key`.
+
+  A credential another sidecar that is not optional also names stays required. Not on a forge
+  relay (`github`).
 - `upstreams` is for forge relays only.
 - After adding or changing a sidecar, the operator runs `sgw recreate` on the host: the gateway
   reads `config.yml` again, the sidecar's compose service is recreated, and the agent's setup in

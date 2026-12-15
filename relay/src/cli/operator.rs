@@ -1955,6 +1955,11 @@ async fn builtin_lines(
     s: &crate::config::SidecarConfig,
     vars: &crate::vars::Vars,
 ) -> Vec<String> {
+    // #894: an optional sidecar this person has no credential for is not used: said, not red,
+    // and not asked (its plugin may well not be running)
+    if let Some(line) = optional_unset_line(name, s, vars) {
+        return vec![line];
+    }
     let sidecar = crate::forge::command::CommandSidecar::configured(
         name,
         s,
@@ -2026,6 +2031,51 @@ async fn builtin_lines(
         });
     }
     out
+}
+
+/// #894: `check`'s line for an optional sidecar whose credentials have no value, if it is one.
+fn optional_unset_line(
+    name: &str,
+    s: &crate::config::SidecarConfig,
+    vars: &crate::vars::Vars,
+) -> Option<String> {
+    if !s.optional {
+        return None;
+    }
+    let unset: Vec<String> = s
+        .credential_refs()
+        .into_iter()
+        .filter(|k| vars.state(k) == crate::vars::State::Missing)
+        .collect();
+    if unset.is_empty() {
+        return None;
+    }
+    Some(tf(
+        "op.check.sidecar_unset",
+        &[
+            ("name", name),
+            (
+                "state",
+                &paint(Tone::Warn, &t("op.check.word.sidecar_unset")),
+            ),
+            (
+                "fix",
+                &unset
+                    .iter()
+                    .map(|k| format!("sgw var set {k}"))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ),
+            (
+                "keys",
+                &unset
+                    .iter()
+                    .map(|k| format!("{{{k}}}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        ],
+    ))
 }
 
 /// `check`'s line for a built-in sidecar, from its `/verify`, and whether it is red (`check`
@@ -3139,6 +3189,9 @@ async fn ask_missing_vars(r: &Resolved) -> anyhow::Result<crate::vars::Vars> {
 /// in — commits from dev are then not signed, which is said — so an empty answer skips it, and a
 /// login without a terminal does not fail on it. An answer that is not a fingerprint is asked
 /// again rather than stored.
+///
+/// #894: so is a credential only optional sidecars refer to (`relay.sidecars.<name>.optional`):
+/// a person who does not use the sidecar skips it, and the login goes on to the upstream.
 async fn ask_missing_vars_with(
     r: &Resolved,
     terminal: bool,
@@ -3153,12 +3206,20 @@ async fn ask_missing_vars_with(
     {
         bail!("config.yml refers to per-person values in the secret store, which is locked: sgw unlock");
     }
-    let signing = signing_var(r);
-    let (optional, required): (Vec<&String>, Vec<&String>) = refs
+    let mut required = Vec::new();
+    let mut signing = Vec::new();
+    let mut sidecars = Vec::new();
+    for k in refs
         .iter()
         .filter(|k| vars.state(k) == crate::vars::State::Missing)
-        .partition(|k| Some(k.as_str()) == signing.as_deref());
-    if optional.is_empty() && required.is_empty() {
+    {
+        match skippable(r, k) {
+            Skippable::No => required.push(k),
+            Skippable::Signing => signing.push(k),
+            Skippable::Sidecars(names) => sidecars.push((k, names)),
+        }
+    }
+    if required.is_empty() && signing.is_empty() && sidecars.is_empty() {
         return Ok(vars);
     }
     if !terminal {
@@ -3172,7 +3233,14 @@ async fn ask_missing_vars_with(
                     .join(", ")
             );
         }
-        for k in &optional {
+        for (k, names) in &sidecars {
+            writeln!(
+                note,
+                "{}",
+                optional_text("op.login.optional_unset", k, names)
+            )?;
+        }
+        for k in &signing {
             writeln!(
                 note,
                 "{{{k}}} has no value: commits from dev are not signed until it has one (sgw var set {k})"
@@ -3180,12 +3248,12 @@ async fn ask_missing_vars_with(
         }
         return Ok(vars);
     }
+    let always = always_secret(r);
     if !required.is_empty() {
         writeln!(
             note,
             "config.yml refers to per-person values that are not in the secret store yet:"
         )?;
-        let always = always_secret(r);
         for k in required {
             let value = ask(&format!("Value for {{{k}}} (not echoed)"))?;
             if value.is_empty() {
@@ -3195,7 +3263,20 @@ async fn ask_missing_vars_with(
             writeln!(note, "stored {{{k}}}")?;
         }
     }
-    for k in optional {
+    for (k, names) in sidecars {
+        let value = ask(&optional_text("op.login.optional_ask", k, &names))?;
+        if value.trim().is_empty() {
+            writeln!(
+                note,
+                "{}",
+                optional_text("op.login.optional_skipped", k, &names)
+            )?;
+            continue;
+        }
+        var_store(&r.paths.control_sock, k, &value, always.contains(k)).await?;
+        writeln!(note, "stored {{{k}}}")?;
+    }
+    for k in signing {
         loop {
             let value = ask(&format!(
                 "Value for {{{k}}}: the SHA256:… of your signing key (ssh-keygen -lf <key>.pub), or empty to skip — commits from dev are then not signed"
@@ -3218,6 +3299,39 @@ async fn ask_missing_vars_with(
         }
     }
     Ok(primed_vars(r).await)
+}
+
+/// #859 / #894: whether a per-person value may be left without one, and what then goes without.
+#[derive(Debug, PartialEq)]
+enum Skippable {
+    /// Everything that refers to it needs it
+    No,
+    /// The signing key's fingerprint: commits from dev are not signed
+    Signing,
+    /// Only these optional sidecars refer to it: they are not used
+    Sidecars(Vec<String>),
+}
+
+fn skippable(r: &Resolved, key: &str) -> Skippable {
+    if signing_var(r).as_deref() == Some(key) {
+        return Skippable::Signing;
+    }
+    match r.optional_var_refs().remove(key) {
+        Some(names) => Skippable::Sidecars(names),
+        None => Skippable::No,
+    }
+}
+
+/// #894: one of the `op.login.optional_*` lines for `key`, which only the sidecars `names` use.
+fn optional_text(id: &str, key: &str, names: &[String]) -> String {
+    tf(
+        id,
+        &[
+            ("sidecars", &names.join(" / ")),
+            ("name", key),
+            ("key", &format!("{{{key}}}")),
+        ],
+    )
 }
 
 #[cfg(test)]
@@ -3594,6 +3708,244 @@ mod tests {
         ask_missing_vars_with(&r, true, &mut answers(&[]), &mut Vec::new())
             .await
             .unwrap();
+    }
+
+    /// #894: `notes` is needed; `wiki` is optional. `{shared/key}` is referred to by both, so it
+    /// is needed too; only `{wiki/key}` may be left without a value.
+    const SIDECARS: &str = "  sidecars:\n    notes:\n      socket: /run/s/notes.sock\n      resources: [notes]\n      credentials: { api_key: \"{notes/key}\", common: \"{shared/key}\" }\n    wiki:\n      socket: /run/s/wiki.sock\n      resources: [wiki]\n      optional: true\n      credentials: { api_key: \"{wiki/key}\", common: \"{shared/key}\" }\n";
+
+    /// #894: the English of the lines `sgw login` says of an optional sidecar's credential (the
+    /// tests below compare with the current language's).
+    #[test]
+    fn the_optional_sidecar_lines_say_what_to_run() {
+        let en = |k: &str| crate::i18n::t_in("en", k);
+        assert_eq!(
+            en("op.login.optional_unset"),
+            "{key} has no value: the optional sidecar {sidecars} is not used until it has one (sgw var set {name})"
+        );
+        assert_eq!(
+            en("op.login.optional_skipped"),
+            "skipped {key}: the optional sidecar {sidecars} is not used until it has a value (sgw var set {name})"
+        );
+        assert_eq!(
+            en("op.login.optional_ask"),
+            "Value for {key} (not echoed), or empty to skip — the optional sidecar {sidecars} is not used without it"
+        );
+    }
+
+    /// #894: without a terminal, a needed value that is missing stops the login and is named; an
+    /// optional sidecar's is not named there. Once the needed ones are set, the optional one is
+    /// said in one line and the login goes on.
+    #[tokio::test]
+    async fn login_without_a_terminal_goes_on_without_an_optional_sidecars_credential() {
+        use crate::vars::State;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, r) = served_config_with(dir.path(), SIDECARS).await;
+
+        let Err(e) = ask_missing_vars_with(&r, false, &mut answers(&[]), &mut Vec::new()).await
+        else {
+            panic!("a needed value is missing");
+        };
+        assert_eq!(
+            e.to_string(),
+            "config.yml refers to {notes/key}, {shared/key} with no value yet; set each with sgw var set <key>"
+        );
+
+        var_store(&r.paths.control_sock, "notes/key", "n", false)
+            .await
+            .unwrap();
+        var_store(&r.paths.control_sock, "shared/key", "s", false)
+            .await
+            .unwrap();
+        let mut note = Vec::new();
+        let vars = ask_missing_vars_with(&r, false, &mut answers(&[]), &mut note)
+            .await
+            .unwrap();
+        assert_eq!(vars.state("wiki/key"), State::Missing);
+        assert_eq!(vars.state("notes/key"), State::Set("n".into()));
+        assert_eq!(
+            String::from_utf8_lossy(&note),
+            format!(
+                "{}\n",
+                optional_text("op.login.optional_unset", "wiki/key", &["wiki".into()])
+            )
+        );
+        if crate::i18n::lang() == "en" {
+            assert_eq!(
+                String::from_utf8_lossy(&note),
+                "{wiki/key} has no value: the optional sidecar wiki is not used until it has one (sgw var set wiki/key)\n"
+            );
+        }
+
+        // ---- with every value there, nothing is said or asked ----
+        var_store(&r.paths.control_sock, "wiki/key", "w", false)
+            .await
+            .unwrap();
+        let mut note = Vec::new();
+        ask_missing_vars_with(&r, false, &mut answers(&[]), &mut note)
+            .await
+            .unwrap();
+        ask_missing_vars_with(&r, true, &mut answers(&[]), &mut note)
+            .await
+            .unwrap();
+        assert!(note.is_empty(), "{}", String::from_utf8_lossy(&note));
+    }
+
+    /// #894: at a terminal the needed values are asked first, and an empty one still stops the
+    /// login; an optional sidecar's is asked after them, and an empty answer skips it.
+    #[tokio::test]
+    async fn login_at_a_terminal_lets_an_optional_sidecars_credential_be_skipped() {
+        use crate::vars::State;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, r) = served_config_with(dir.path(), SIDECARS).await;
+
+        // ---- a needed one left empty stops it, before the optional one is asked ----
+        let Err(e) = ask_missing_vars_with(&r, true, &mut answers(&[""]), &mut Vec::new()).await
+        else {
+            panic!("an empty needed value is stored");
+        };
+        assert_eq!(e.to_string(), "the value is empty; nothing was stored");
+
+        // ---- the needed ones given, the optional one skipped ----
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mut left: std::collections::VecDeque<&str> = ["n", "s", "  "].into();
+        let seen = asked.clone();
+        let mut ask = move |q: &str| -> anyhow::Result<String> {
+            seen.lock().unwrap().push(q.to_string());
+            left.pop_front()
+                .map(str::to_string)
+                .ok_or_else(|| anyhow::anyhow!("asked once too often"))
+        };
+        let mut note = Vec::new();
+        let vars = ask_missing_vars_with(&r, true, &mut ask, &mut note)
+            .await
+            .unwrap();
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                "Value for {notes/key} (not echoed)".to_string(),
+                "Value for {shared/key} (not echoed)".to_string(),
+                optional_text("op.login.optional_ask", "wiki/key", &["wiki".into()]),
+            ]
+        );
+        let said = String::from_utf8_lossy(&note);
+        assert!(
+            said.ends_with(&format!(
+                "stored {{notes/key}}\nstored {{shared/key}}\n{}\n",
+                optional_text("op.login.optional_skipped", "wiki/key", &["wiki".into()])
+            )),
+            "{said}"
+        );
+        assert_eq!(vars.state("notes/key"), State::Set("n".into()));
+        assert_eq!(vars.state("wiki/key"), State::Missing);
+        assert_eq!(stored(&r, "wiki/key").await, State::Missing);
+
+        // ---- asked again next time, and a value given is stored ----
+        let mut note = Vec::new();
+        let vars = ask_missing_vars_with(&r, true, &mut answers(&["w"]), &mut note)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&note), "stored {wiki/key}\n");
+        assert_eq!(vars.state("wiki/key"), State::Set("w".into()));
+    }
+
+    /// #894: the signing key and an optional sidecar's credential, both missing, are both said
+    /// and neither stops a login without a terminal; the signing key's words are as they were.
+    #[tokio::test]
+    async fn the_signing_key_and_an_optional_sidecar_are_both_skippable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, r) = served_config_with(
+            dir.path(),
+            &format!(
+                "{SIGNING}  sidecars:\n    wiki:\n      socket: /run/s/wiki.sock\n      resources: [wiki]\n      optional: true\n      credentials: {{ api_key: \"{{wiki/key}}\" }}\n"
+            ),
+        )
+        .await;
+        assert_eq!(skippable(&r, "signing_key"), Skippable::Signing);
+        assert_eq!(
+            skippable(&r, "wiki/key"),
+            Skippable::Sidecars(vec!["wiki".into()])
+        );
+        let mut note = Vec::new();
+        ask_missing_vars_with(&r, false, &mut answers(&[]), &mut note)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&note),
+            format!(
+                "{}\n{{signing_key}} has no value: commits from dev are not signed until it has one (sgw var set signing_key)\n",
+                optional_text("op.login.optional_unset", "wiki/key", &["wiki".into()])
+            )
+        );
+    }
+
+    /// #894: `check` of an optional built-in sidecar with no value for its credential: a warning
+    /// naming what sets it up, never red (`check` exits 0 for it), and the sidecar is not asked.
+    /// One that is not optional, or whose value is locked, stays red.
+    #[tokio::test]
+    async fn check_warns_of_an_optional_sidecar_without_its_credential() {
+        use super::super::color::set_for_tests;
+        use crate::vars::{State, Vars};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.yml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "allow_domains: [github.com, jira.example.com]\ndomain_handlers:\n  github.com: {{ handler: github }}\n  jira.example.com: {{ handler: https-relay }}\nrelay:\n  state_dir: {}\n  sidecars:\n    jira:\n      plugin: jira\n      host: jira.example.com\n      deployment: datacenter\n      optional: true\n      credentials: {{ token: \"{{jira/token}}\" }}\n    jira-ops:\n      plugin: jira\n      host: jira.example.com\n      deployment: datacenter\n      credentials: {{ token: \"{{ops/token}}\" }}\n  project: {{ name: x }}\n",
+                dir.path().display(),
+            ),
+        )
+        .unwrap();
+        let r = resolve(&cfg).unwrap();
+        let vars = Vars::new();
+        vars.replace_all(std::collections::HashMap::from([
+            ("jira/token".to_string(), State::Missing),
+            ("ops/token".to_string(), State::Missing),
+        ]));
+        let lines = |name: &'static str| {
+            let r = &r;
+            let vars = &vars;
+            async move { builtin_lines(r, name, &r.relay.sidecars[name], vars).await }
+        };
+        set_for_tests(Some(true));
+        let warn = paint(Tone::Warn, &t("op.check.word.sidecar_unset"));
+        let bad = paint(Tone::Bad, &t("op.check.word.error"));
+
+        let optional = lines("jira").await;
+        assert_eq!(optional.len(), 1, "{optional:?}");
+        assert!(
+            optional[0].contains(&warn)
+                && optional[0].contains("{jira/token}")
+                && optional[0].contains("sgw var set jira/token")
+                && !optional[0].contains(&bad),
+            "{optional:?}"
+        );
+        // not optional: asked, and red (its socket is not there)
+        let needed = lines("jira-ops").await;
+        assert!(needed[0].contains(&bad), "{needed:?}");
+
+        // optional, with a value that is there or locked: asked like any other
+        vars.replace_all(std::collections::HashMap::from([(
+            "jira/token".to_string(),
+            State::Locked,
+        )]));
+        let locked = lines("jira").await;
+        assert!(locked[0].contains(&bad), "{locked:?}");
+        set_for_tests(None);
+
+        set_for_tests(Some(false));
+        vars.replace_all(std::collections::HashMap::from([(
+            "jira/token".to_string(),
+            State::Missing,
+        )]));
+        let plain = lines("jira").await;
+        set_for_tests(None);
+        if crate::i18n::lang() == "en" {
+            assert_eq!(
+                plain,
+                ["  sidecar jira:  not set up — no value for {jira/token}; it is optional and not used until set (sgw var set jira/token)"]
+            );
+        }
     }
 
     /// #334: a value set as a secret cannot be read back, stays a secret when it is replaced

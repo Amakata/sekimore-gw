@@ -1141,9 +1141,18 @@ pub fn without_timing(stderr: &str) -> String {
         .collect()
 }
 
+/// What `sekimore-relay check` says of one built-in sidecar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarState {
+    Ok,
+    /// #894: optional, and this person has no value for its credential: not used, not a fault
+    NotSetUp,
+    Bad,
+}
+
 /// #595: the `sidecar <name>: <state> — <what>` lines of `sekimore-relay check`, as (name,
-/// passed, the line). A gateway before 0.3.2 prints none.
-pub fn sidecar_lines(check: &str) -> Vec<(String, bool, String)> {
+/// state, the line). A gateway before 0.3.2 prints none.
+pub fn sidecar_lines(check: &str) -> Vec<(String, SidecarState, String)> {
     let plain = |l: &str| {
         // drop colour escapes: ESC [ … m
         let mut out = String::new();
@@ -1171,8 +1180,19 @@ pub fn sidecar_lines(check: &str) -> Vec<(String, bool, String)> {
                 .strip_prefix("sidecar ")
                 .or_else(|| t.strip_prefix("サイドカー "))?;
             let (name, said) = rest.split_once(':')?;
-            let ok = said.trim_start().starts_with("ok ");
-            Some((name.to_string(), ok, l.trim().to_string()))
+            let said = said.trim_start();
+            // the state words: op.check.word.ok, op.check.word.sidecar_unset in either language
+            let state = if said.starts_with("ok ") {
+                SidecarState::Ok
+            } else if ["not set up ", "未設定 "]
+                .iter()
+                .any(|w| said.starts_with(w))
+            {
+                SidecarState::NotSetUp
+            } else {
+                SidecarState::Bad
+            };
+            Some((name.to_string(), state, l.trim().to_string()))
         })
         .collect()
 }
@@ -1183,9 +1203,11 @@ fn builtin_sidecars(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.skip("no built-in sidecar is configured (relay.sidecars.<name>.plugin)");
         return Ok(());
     }
-    for (name, ok, line) in lines {
-        if ok {
+    for (name, state, line) in lines {
+        if state == SidecarState::Ok {
             ctx.ok(&line);
+        } else if state == SidecarState::NotSetUp {
+            ctx.warn(&line);
         } else {
             ctx.fail(&format!(
                 "{line} — fix the key (sgw var set <key> --secret) or relay.sidecars.{name}.host, then sgw check"
@@ -2870,9 +2892,26 @@ mod tests {
         let check = "  project tokens:  1 active / 1 total\n  sidecar redmine:  \u{1b}[32mok\u{1b}[0m — redmine.example.com: the API key signs in as bot\n  サイドカー jira: \u{1b}[31mエラー\u{1b}[0m — jira.example.com refused the API key (401)\n";
         let got = sidecar_lines(check);
         assert_eq!(got.len(), 2);
-        assert_eq!((got[0].0.as_str(), got[0].1), ("redmine", true));
-        assert_eq!((got[1].0.as_str(), got[1].1), ("jira", false));
+        assert_eq!((got[0].0.as_str(), got[0].1), ("redmine", SidecarState::Ok));
+        assert_eq!((got[1].0.as_str(), got[1].1), ("jira", SidecarState::Bad));
         assert!(got[1].2.contains("401") && !got[1].2.contains('\u{1b}'));
+        // #894: an optional one with no credential, in either language
+        let check = "  sidecar jira:  \u{1b}[33mnot set up\u{1b}[0m — no value for {jira/token}; it is optional and not used until set (sgw var set jira/token)\n  サイドカー wiki: 未設定 — {wiki/token} に値がありません\n";
+        let got = sidecar_lines(check);
+        assert_eq!(
+            got.iter().map(|g| (g.0.as_str(), g.1)).collect::<Vec<_>>(),
+            [
+                ("jira", SidecarState::NotSetUp),
+                ("wiki", SidecarState::NotSetUp)
+            ]
+        );
+        for lang in ["en", "ja"] {
+            let word = crate::i18n::t_in(lang, "op.check.word.sidecar_unset");
+            assert!(
+                ["not set up", "未設定"].contains(&word.as_str()),
+                "{lang}: {word}"
+            );
+        }
         assert!(sidecar_lines("  authorized_keys: 1 key(s)\n").is_empty());
     }
 

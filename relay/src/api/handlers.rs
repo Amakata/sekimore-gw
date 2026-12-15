@@ -504,6 +504,10 @@ async fn sidecar_command(
             }
         ),
     })?;
+    // #894: an optional sidecar this person has no credential for, refused as not set up
+    if let Some(e) = sidecar.refuse_unset() {
+        return Err(e);
+    }
     let spec = sidecar.command(&command).await?;
     // #595: a command with a target is decided on the one target the agent names, never on the
     // project-wide keys; one without is decided as before, and takes no target

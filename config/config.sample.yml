@@ -233,6 +233,13 @@ database_path: "/data/security_gateway.db"
 #   # 0.3.2+ (#715) mask secrets in what the built-in sidecars return (docs/redact.md). Off unless written.
 #   # redact: secrets             # or off, or { mode, rules: [{name, pattern}], keys: [...], allow: [...] }
 #   #                             # relay.sidecars.<name>.redact adds to it; its mode wins
+#   # sidecars:                   # 0.3.2+ Jira, Confluence, Redmine, a sidecar of your own (docs/sidecar-protocol.md)
+#   #   jira:
+#   #     plugin: jira
+#   #     optional: true          # 0.3.4+ (#894) only some people use it: sgw login lets the others skip
+#   #                             # its credentials, sgw check warns instead of failing, and a call without
+#   #                             # them is refused as not set up. A credential a sidecar that is not
+#   #                             # optional also names stays required
 #   project:
 #     name: case-a
 #     repos:

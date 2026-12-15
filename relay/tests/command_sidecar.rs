@@ -119,10 +119,21 @@ async fn run_replying(
     credential: State,
     reply: Option<Value>,
 ) -> Run {
+    run_with(grants, describe, credential, reply, false).await
+}
+
+/// `run_replying`, the sidecar `optional` (#894) or not.
+async fn run_with(
+    grants: &[&str],
+    describe: Value,
+    credential: State,
+    reply: Option<Value>,
+    optional: bool,
+) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let sock: PathBuf = tmp.path().join("notes.sock");
     let seen = fake_sidecar(&sock, describe, reply);
-    let f = start(sock, grants, credential).await;
+    let f = start_with(sock, grants, credential, optional).await;
     // the socket's directory lives as long as the fixture
     std::mem::forget(tmp);
     Run { f, seen }
@@ -130,6 +141,16 @@ async fn run_replying(
 
 /// The gateway's API with the `notes` sidecar at `sock`.
 async fn start(sock: PathBuf, grants: &[&str], credential: State) -> ApiFixture {
+    start_with(sock, grants, credential, false).await
+}
+
+/// `start`, the sidecar `optional` (#894) or not.
+async fn start_with(
+    sock: PathBuf,
+    grants: &[&str],
+    credential: State,
+    optional: bool,
+) -> ApiFixture {
     let vars = Vars::new();
     vars.replace_all(HashMap::from([(KEY.to_string(), credential)]));
     let mut project = project_case_a(&["pr:create"]);
@@ -149,14 +170,17 @@ async fn start(sock: PathBuf, grants: &[&str], credential: State) -> ApiFixture 
         move |audit| {
             BTreeMap::from([(
                 "notes".to_string(),
-                Arc::new(CommandSidecar::new(
-                    "notes",
-                    &sock,
-                    vec!["notes".into()],
-                    BTreeMap::from([("api_key".to_string(), KEY.to_string())]),
-                    vars,
-                    audit,
-                )),
+                Arc::new(
+                    CommandSidecar::new(
+                        "notes",
+                        &sock,
+                        vec!["notes".into()],
+                        BTreeMap::from([("api_key".to_string(), KEY.to_string())]),
+                        vars,
+                        audit,
+                    )
+                    .optional(optional),
+                ),
             )])
         },
     )
@@ -257,6 +281,130 @@ async fn a_locked_store_stops_a_command_that_needs_a_credential() {
     .await;
     assert_eq!(code, 503);
     assert!(resp.error.unwrap().contains("sgw unlock"));
+    assert!(commands_sent(&r.seen).is_empty());
+}
+
+/// #894: an optional sidecar without its credential is not set up for this person: the agent's
+/// call is refused as that, naming what sets it up, and the sidecar hears nothing of it.
+#[tokio::test]
+async fn an_optional_sidecar_without_its_credential_is_refused_as_not_set_up() {
+    let r = run_with(&["notes:write"], describe(), State::Missing, None, true).await;
+    let cli = agent_cli(&r.f).await;
+    let (code, stdout, stderr) = sgw_agent(&cli, &["notes", "note", "add", "--text", "hi"]).await;
+    assert_ne!(code, 0, "{stdout}");
+    assert!(
+        stderr.contains("the notes sidecar is not set up: it is optional, and {notes/api_key} is not set for this person; the operator sets it on the host running docker: sgw var set notes/api_key"),
+        "{stderr}"
+    );
+    assert!(commands_sent(&r.seen).is_empty());
+    let (code, resp) = post(
+        r.f.addr,
+        "/x/notes/note/add",
+        Some(&r.f.token),
+        &add(json!("hi")),
+    )
+    .await;
+    assert_eq!(code, 503);
+    assert!(resp.error.unwrap().contains("is not set up"));
+    assert!(commands_sent(&r.seen).is_empty());
+    // on the record as a refused call
+    let audit = std::fs::read_to_string(&r.f.audit_path).unwrap();
+    assert!(
+        audit
+            .lines()
+            .any(|l| l.contains("api_error") && l.contains("/x/notes/note/add")),
+        "{audit}"
+    );
+}
+
+/// #894: `optional: true` in config.yml reaches the sidecar the gateway builds from it
+/// (`CommandSidecar::configured`, as `serve` does).
+#[tokio::test]
+async fn optional_in_config_yml_makes_the_configured_sidecar_refuse_as_not_set_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock: PathBuf = tmp.path().join("notes.sock");
+    let seen = fake_sidecar(&sock, describe(), None);
+    let text = format!(
+        "domain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  sidecars:\n    notes:\n      socket: {}\n      resources: [notes]\n      optional: true\n      credentials: {{ api_key: \"{{{KEY}}}\" }}\n  project:\n    name: case-a\n    repos:\n      - {{ name: LibOrg/awesome-lib, mode: read-write }}\n    permissions: [pr:create, notes:write]\n",
+        sock.display()
+    );
+    let r = sekimore_relay::config::parse(Path::new("t.yml"), &text)
+        .unwrap()
+        .resolve()
+        .unwrap();
+    let vars = Vars::new();
+    vars.replace_all(HashMap::from([(KEY.to_string(), State::Missing)]));
+    let s = r.relay.sidecars["notes"].clone();
+    let project = r.project.clone();
+    let f = start_api_with_commands(
+        r.project.clone(),
+        BootstrapMode::Auto,
+        true,
+        vec![],
+        None,
+        Forge::BuiltIn,
+        move |audit| {
+            BTreeMap::from([(
+                "notes".to_string(),
+                Arc::new(CommandSidecar::configured(
+                    "notes", &s, &project, vars, audit,
+                )),
+            )])
+        },
+    )
+    .await;
+    let (code, resp) = post(
+        f.addr,
+        "/x/notes/note/add",
+        Some(&f.token),
+        &add(json!("hi")),
+    )
+    .await;
+    assert_eq!(code, 503);
+    assert!(resp
+        .error
+        .unwrap()
+        .starts_with("the notes sidecar is not set up: it is optional"),);
+    assert!(commands_sent(&seen).is_empty());
+}
+
+/// #894: with its credential set, an optional sidecar works as any other.
+#[tokio::test]
+async fn an_optional_sidecar_with_its_credential_is_used() {
+    let r = run_with(
+        &["notes:write"],
+        describe(),
+        State::Set(SECRET.into()),
+        None,
+        true,
+    )
+    .await;
+    let (code, resp) = post(
+        r.f.addr,
+        "/x/notes/note/add",
+        Some(&r.f.token),
+        &add(json!("hi")),
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(
+        commands_sent(&r.seen)[0]["credentials"],
+        json!({"api_key": SECRET})
+    );
+}
+
+/// #894: a sidecar that is not optional, without its credential, is refused where the call needs
+/// it, with the command that sets it (as before 0.3.4).
+#[tokio::test]
+async fn a_needed_credential_with_no_value_stops_the_command() {
+    let r = run(&["notes:write"], describe(), State::Missing).await;
+    let cli = agent_cli(&r.f).await;
+    let (code, _, stderr) = sgw_agent(&cli, &["notes", "note", "add", "--text", "hi"]).await;
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("the notes sidecar's credential api_key: {notes/api_key} has no value in the secret store; the operator sets it on the host running docker: sgw var set notes/api_key"),
+        "{stderr}"
+    );
     assert!(commands_sent(&r.seen).is_empty());
 }
 
