@@ -16151,7 +16151,18 @@ fn update_apply_on_a_new_host_says_why_nothing_could_be_recorded() {
         let sha = sha256_hex(CFG_A)[..24].to_string();
         let out = run(&["--approve", &h, "--approve-config", &sha]);
         let (stdout, stderr) = text(&out);
-        assert_eq!(out.status.code(), Some(0), "{env}: {stdout}{stderr}");
+        // another's volume: the run goes on, and fails, naming it in what is left
+        let refused = matches!(env, "FAKE_CREATE_RACE" | "FAKE_VOLUME_APPEARS");
+        assert_eq!(
+            out.status.code(),
+            Some(if refused { 1 } else { 0 }),
+            "{env}: {stdout}{stderr}"
+        );
+        assert_eq!(
+            stdout.contains("  - the gateway's data volume gateway-data-sgw-sample is not this project's, so nothing was recorded in it: see what made it (docker volume inspect gateway-data-sgw-sample); if it is not yours, docker volume rm gateway-data-sgw-sample, then sgw update --apply"),
+            refused,
+            "{env}: {stdout}"
+        );
         assert!(
             stderr.contains(&format!(
                 "The approval could not be recorded, so it will be asked again next time: {why}"
@@ -16303,12 +16314,109 @@ fn update_apply_makes_no_volume_for_another_data_source_or_an_external_one() {
             "{stderr}"
         );
         assert!(volume_creates(&f).is_empty(), "{}", log(&f));
-        // now current: not asked at every run
+        // now current: not asked at every run, and the dry run says the same
         fresh_log(&f);
         let out = run(&[]);
         let (stdout, stderr) = text(&out);
         assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
         assert!(stdout.contains("Everything is up to date."), "{stdout}");
         assert!(!log(&f).contains("run --rm"), "{}", log(&f));
+        let out = new_host_cmd(&f, &dir, &["update", "--offline"])
+            .env("FAKE_COMPOSE_JSON", &merged)
+            .output()
+            .unwrap();
+        let (stdout, _) = text(&out);
+        assert!(stdout.contains("Everything is up to date."), "{stdout}");
+        assert!(!stdout.contains("approved no configuration"), "{stdout}");
     }
+}
+
+/// #899: a config.yml with no configuration in it (`{}`, `---`, comments): nothing to approve, so
+/// with the volume there and the files current nothing is checked, and the dry run says current.
+#[test]
+fn an_empty_config_yml_leaves_a_current_project_current() {
+    for empty in ["{}\n", "---\n", "# nothing yet\n"] {
+        let f = fixture();
+        let dir = new_host_project(&f, false);
+        std::fs::write(dir.join(".devcontainer/config/config.yml"), empty).unwrap();
+        fresh_log(&f);
+        for args in [
+            &["update", "--offline"][..],
+            &["update", "--apply", "--offline", "--yes"],
+        ] {
+            let out = new_host_cmd(&f, &dir, args)
+                .env_remove("FAKE_NO_VOLUME")
+                .output()
+                .unwrap();
+            let (stdout, stderr) = text(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{empty:?} {args:?}: {stdout}{stderr}"
+            );
+            assert!(stdout.contains("Everything is up to date."), "{stdout}");
+            assert!(!stdout.contains("approved no configuration"), "{stdout}");
+        }
+        assert!(!log(&f).contains("run --rm"), "{empty:?}: {}", log(&f));
+    }
+}
+
+/// #899: config.yml approved on this host, then the data volume removed (`docker volume rm`):
+/// the files current, the check runs all the same, and the volume is made again with version 1.
+#[test]
+fn update_apply_after_the_data_volume_was_removed_records_again() {
+    let f = fixture();
+    let dir = new_host_project(&f, false);
+    let run = |extra: &[&str]| {
+        let mut args = vec!["update", "--apply", "--offline", "--yes"];
+        args.extend_from_slice(extra);
+        new_host_cmd(&f, &dir, &args).output().unwrap()
+    };
+    let h = approve_hash(&text(&run(&[])).1);
+    let sha = sha256_hex(CFG_A)[..24].to_string();
+    let out = run(&["--approve", &h, "--approve-config", &sha]);
+    assert!(out.status.success(), "{}", text(&out).1);
+    // the volume gone, and with it what the fake keeps in it
+    for kept in ["vol-gateway-data-sgw-sample", "db", "approved"] {
+        let _ = std::fs::remove_file(format!("{}.{kept}", f.log.display()));
+    }
+    fresh_log(&f);
+    let out = run(&[]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stderr.contains("Approve them with: "), "{stderr}");
+    let out = run(&["--approve", &h, "--approve-config", &sha]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("Made the gateway's data volume"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Configuration approved as version 1"),
+        "{stdout}"
+    );
+    assert_eq!(running_config(&f), Some((1, CFG_A.to_string())));
+    // the gateway runs (the fake's): it is restarted to run it
+    assert!(
+        stdout.contains("  - run the configuration approved above: sgw restart"),
+        "{stdout}"
+    );
+}
+
+/// #899: offline on a new host without the gateway's image (none from its registry here): the
+/// approvals cannot be written, so nothing is asked, made or written.
+#[test]
+fn update_apply_on_a_new_host_without_the_gateway_image_makes_nothing() {
+    let f = fixture();
+    let dir = new_host_project(&f, true);
+    let out = new_host_cmd(&f, &dir, &["update", "--apply", "--offline", "--yes"])
+        .env("FAKE_NO_DIGEST", "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stderr.contains("Nothing was changed."), "{stderr}");
+    assert!(volume_creates(&f).is_empty(), "{}", log(&f));
+    assert!(!log(&f).contains("run --rm"), "{}", log(&f));
 }

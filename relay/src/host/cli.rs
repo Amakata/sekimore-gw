@@ -472,6 +472,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 preapproved: None,
                 approve_config: approve_config.as_deref(),
                 config_changed: Default::default(),
+                refused_volume: Default::default(),
             };
             let approvals::Verdict::Go(hash) = gate.before()? else {
                 return Ok(1);
@@ -504,6 +505,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 preapproved: None,
                 approve_config: approve_config.as_deref(),
                 config_changed: Default::default(),
+                refused_volume: Default::default(),
             };
             let approvals::Verdict::Go(hash) = gate.before()? else {
                 return Ok(1);

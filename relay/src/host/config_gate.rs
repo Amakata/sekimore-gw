@@ -330,6 +330,7 @@ pub fn before(gate: &Gate, c: &Checked) -> anyhow::Result<Outcome> {
         }
         // not written: the command goes on, the gateway runs what it ran, the next run asks again
         Err(e) => {
+            gate.note_refused(&e);
             eprintln!(
                 "{}",
                 tf("sgw.config.record_failed", &[("error", &format!("{e:#}"))])

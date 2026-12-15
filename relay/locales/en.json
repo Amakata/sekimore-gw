@@ -770,6 +770,8 @@
   "sgw.update.owned_none": "What your own files need: nothing",
   "sgw.update.remain": "What is left (for you)",
   "sgw.update.r_recreate": "recreate the gateway: sgw recreate",
+  "sgw.update.r_restart_config": "run the configuration approved above: sgw restart",
+  "sgw.update.r_volume_refused": "the gateway's data volume {volume} is not this project's, so nothing was recorded in it: see what made it (docker volume inspect {volume}); if it is not yours, docker volume rm {volume}, then sgw update --apply",
   "sgw.update.r_verify": "the compose settings changed while the gateway was recreated (said above): sgw verify",
   "sgw.update.r_unlock": "unlock the secret store: sgw unlock",
   "sgw.update.r_sidecars": "start the sidecars named above: sgw recreate --sidecars",
