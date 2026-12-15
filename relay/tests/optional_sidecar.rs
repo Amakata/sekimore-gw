@@ -156,7 +156,8 @@ async fn login_without_a_terminal_says_nothing_when_every_value_is_set() {
 
 /// `check` says the optional sidecar is not set up, as a warning with what sets it up, and does
 /// not ask it; the needed one is asked and red. (`check` exits 1 here for the needed one and the
-/// missing upstream token; the exit for the warning alone is held in the unit tests.)
+/// missing upstream token; the unit tests hold that the warning is not painted red, which is what
+/// sets the exit status.)
 #[tokio::test(flavor = "multi_thread")]
 async fn check_warns_of_an_optional_sidecar_without_its_credential() {
     let dir = tempfile::tempdir().unwrap();

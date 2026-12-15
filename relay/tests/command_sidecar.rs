@@ -317,6 +317,57 @@ async fn an_optional_sidecar_without_its_credential_is_refused_as_not_set_up() {
     );
 }
 
+/// #894: `optional: true` in config.yml reaches the sidecar the gateway builds from it
+/// (`CommandSidecar::configured`, as `serve` does).
+#[tokio::test]
+async fn optional_in_config_yml_makes_the_configured_sidecar_refuse_as_not_set_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock: PathBuf = tmp.path().join("notes.sock");
+    let seen = fake_sidecar(&sock, describe(), None);
+    let text = format!(
+        "domain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  sidecars:\n    notes:\n      socket: {}\n      resources: [notes]\n      optional: true\n      credentials: {{ api_key: \"{{{KEY}}}\" }}\n  project:\n    name: case-a\n    repos:\n      - {{ name: LibOrg/awesome-lib, mode: read-write }}\n    permissions: [pr:create, notes:write]\n",
+        sock.display()
+    );
+    let r = sekimore_relay::config::parse(Path::new("t.yml"), &text)
+        .unwrap()
+        .resolve()
+        .unwrap();
+    let vars = Vars::new();
+    vars.replace_all(HashMap::from([(KEY.to_string(), State::Missing)]));
+    let s = r.relay.sidecars["notes"].clone();
+    let project = r.project.clone();
+    let f = start_api_with_commands(
+        r.project.clone(),
+        BootstrapMode::Auto,
+        true,
+        vec![],
+        None,
+        Forge::BuiltIn,
+        move |audit| {
+            BTreeMap::from([(
+                "notes".to_string(),
+                Arc::new(CommandSidecar::configured(
+                    "notes", &s, &project, vars, audit,
+                )),
+            )])
+        },
+    )
+    .await;
+    let (code, resp) = post(
+        f.addr,
+        "/x/notes/note/add",
+        Some(&f.token),
+        &add(json!("hi")),
+    )
+    .await;
+    assert_eq!(code, 503);
+    assert!(resp
+        .error
+        .unwrap()
+        .starts_with("the notes sidecar is not set up: it is optional"),);
+    assert!(commands_sent(&seen).is_empty());
+}
+
 /// #894: with its credential set, an optional sidecar works as any other.
 #[tokio::test]
 async fn an_optional_sidecar_with_its_credential_is_used() {
