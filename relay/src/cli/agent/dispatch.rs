@@ -35,10 +35,10 @@ fn apply_filters(req: &mut ApiRequest, f: ListFilters) {
 const OLDER_BOARD: &str =
     "the gateway predates the board filters, --sort, --json and summary; it needs sekimore-gw 0.3.2 or later";
 
-/// #890: a gateway before #890 drops `archived` and lists the board's live items, which would read
-/// as the archived ones.
+/// #890: a gateway or a forge relay sidecar before #890 drops `archived` and lists the board's live
+/// items, which would read as the archived ones.
 const OLDER_ARCHIVED: &str =
-    "the gateway predates --archived and --include-archived; it needs sekimore-gw 0.3.3 or later";
+    "the gateway or its forge relay predates --archived and --include-archived; it needs sekimore-gw 0.3.4 or later";
 
 /// #890: `archived` of the request, from `--archived` / `--include-archived`. Not a filter: GitHub
 /// lists the archived items only when asked, so it is asked, a page at a time like the live ones.

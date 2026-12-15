@@ -159,7 +159,7 @@ sekimore github project add-item / update-item --board 2      [project:add_item]
                                                               #   add-item で足したばかりのアイテムは、しばらく project list に
                                                               #   出ないことがある（GitHub 側の遅れ。関所は何もキャッシュしない）。
                                                               #   add-item が表示したアイテムの id を使う
-sekimore github project archive / unarchive --item-id I       [project:update_item]  アイテムをアーカイブする・ボードに戻す
+sekimore github project archive / unarchive --board 2 --item-id I   [project:update_item]  アイテムをアーカイブする・ボードに戻す
 ```
 
 - ボードは `--board <番号>` で指定します。書き方は config.yml やボードの URL（`github.com/users/<user>/projects/<n>`）と同じです。案件のボードが 1 枚だけなら、そのボードが既定になるので省略できます。`--project-id PVT_…` も受け付けますが、その node ID を出力するコマンドは運用者しか実行できないため、あなたは調べられません。

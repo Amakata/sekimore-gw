@@ -1426,6 +1426,16 @@ async fn archive_and_unarchive_take_update_item() {
             assert_eq!(sent.body["variables"]["item"], "PVTI_big3");
             assert_eq!(sent.body["variables"]["project"], "PVT_mix9");
         }
+        // the audit says which item on which board, not only the repository of the call
+        let audit = std::fs::read_to_string(&f.audit_path).unwrap();
+        for cmd in ["archive", "unarchive"] {
+            let line = audit
+                .lines()
+                .find(|l| l.contains("\"api_ok\"") && l.contains(&format!("/project/{cmd}\"")))
+                .unwrap_or_else(|| panic!("{audit}"));
+            assert!(line.contains("\"item_id\":\"PVTI_big3\""), "{line}");
+            assert!(line.contains("\"board\":\"13\""), "{line}");
+        }
 
         let (f, cli) = mixed_boards(sidecar, &["project:read"]).await;
         let (code, out, err) = run(
@@ -1451,6 +1461,12 @@ async fn archive_and_unarchive_take_update_item() {
                 .is_some_and(|q| q.contains("mutation"))),
             "nothing reached GitHub"
         );
+        let audit = std::fs::read_to_string(&f.audit_path).unwrap();
+        let line = audit
+            .lines()
+            .find(|l| l.contains("\"api_error\"") && l.contains("/project/archive\""))
+            .unwrap_or_else(|| panic!("{audit}"));
+        assert!(line.contains("\"item_id\":\"PVTI_big3\""), "{line}");
     }
 }
 
@@ -1490,7 +1506,7 @@ async fn archived_from_an_older_gateway_is_refused() {
     ] {
         let (code, out, err) = run(&cli, repo, args).await;
         assert_eq!(code, 1, "{args:?}: {out}");
-        assert!(err.contains("needs sekimore-gw 0.3.3"), "{err}");
+        assert!(err.contains("needs sekimore-gw 0.3.4"), "{err}");
         assert!(out.is_empty(), "{out}");
     }
     // without the flags, the board is what it is

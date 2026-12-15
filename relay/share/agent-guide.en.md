@@ -159,7 +159,7 @@ sekimore github project add-item / update-item --board 2      [project:add_item]
                                                               #   an item add-item just added can be missing from project list
                                                               #   for a while (GitHub's lag; the relay caches nothing). The item
                                                               #   id add-item prints is the one to use
-sekimore github project archive / unarchive --item-id I       [project:update_item]  archive an item, or put it back
+sekimore github project archive / unarchive --board 2 --item-id I   [project:update_item]  archive an item, or put it back
 ```
 
 - Specify a board with `--board <number>`, in the same form as config.yml and the board URL (`github.com/users/<user>/projects/<n>`). If the project has only one board, that board is the default and you can omit the option. `--project-id PVT_…` is also accepted, but only the operator can run the command that prints that node ID, so you cannot look it up.
