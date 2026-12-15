@@ -18,6 +18,7 @@
      sidecars:
        jira:
          plugin: jira                       # socket and resources: the plugin's own (#743)
+         # optional: true                     # 0.3.4+: 使う人が一部だけのとき (docs/sidecar-protocol.md)
          host: example.atlassian.net
          deployment: cloud                    # または datacenter
          # path: /jira                        # コンテキストパスの下にある Data Center

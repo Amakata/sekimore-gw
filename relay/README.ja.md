@@ -498,6 +498,7 @@ sgw var set --secret corp/token   # 書き込み専用。置き換えはでき�
 - `{name}` にできるのは値だけ。`Key=Value` を丸ごと `{opt}` にすることや、オプション名に `{name}` を書くことは、読み込み時に拒否します。
 - ssh のオプションに入る値は `[A-Za-z0-9._@:,/-]` だけ。値を埋めた後のオプションにも、通常の検査をかけ直します。
 - `sgw login` は、config が参照しているのに値が無いキーをまとめて聞きます。ストアが施錠中か値が無い間は、その上流に繋がず、実行すべきコマンドをエラーで示します。
+- 0.3.4+ (#894): 任意のサイドカー（`relay.sidecars.<name>.optional: true`）だけが参照する資格情報は、値が無くてもかまいません。`sgw login` は空の答えで飛ばせ、`sgw check` は警告だけにします。[docs/sidecar-protocol.md](../docs/sidecar-protocol.md#configuration) を参照。
 - `sgw check` は `{bastion}: set` / `missing` / `locked` を表示し、値は出しません。
 - `relay.signing_key.fingerprint` には `{name}` を 1 つだけ書けます（`"{signing_key}"`）。読んだ値は fingerprint か確かめます（#859）。
 - `--secret` で入れた値と proxy のパスワードは、`sgw var get` で読み戻せません。置き換えても秘密のままで、`sgw var delete` で消すまで続きます。操作者の端末に値を出さないための仕組みで、gateway は使うために値を読むので、ホストを握った人からは隠せません。

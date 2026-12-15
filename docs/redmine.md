@@ -24,6 +24,7 @@ what to write instead.
      sidecars:
        redmine:
          plugin: redmine                       # socket and resources: the plugin's own (#743)
+         # optional: true                     # 0.3.4+: only some people use it (docs/sidecar-protocol.md)
          host: redmine.example.com
          # path: /redmine                     # when Redmine is served under a sub-URI
          # timezone: Asia/Tokyo               # the zone dates are read in (default UTC)

@@ -26,6 +26,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
      sidecars:
        confluence:
          plugin: confluence                       # socket and resources: the plugin's own (#743)
+         # optional: true                     # 0.3.4+: 使う人が一部だけのとき (docs/sidecar-protocol.md)
          host: example.atlassian.net
          deployment: cloud                 # または datacenter
          # attachment_max: 20971520        # 返す添付ファイルの上限（バイト、既定 20 MiB）

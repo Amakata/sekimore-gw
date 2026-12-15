@@ -23,6 +23,7 @@ The protocol and what the gateway checks: [sidecar-protocol.md](sidecar-protocol
      sidecars:
        jira:
          plugin: jira                       # socket and resources: the plugin's own (#743)
+         # optional: true                     # 0.3.4+: only some people use it (docs/sidecar-protocol.md)
          host: example.atlassian.net
          deployment: cloud                    # or datacenter
          # path: /jira                        # Data Center under a context path

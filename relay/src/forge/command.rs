@@ -621,6 +621,9 @@ pub struct CommandSidecar {
     declared: Vec<String>,
     /// credential name → secret-store key
     credentials: BTreeMap<String, String>,
+    /// #894: `relay.sidecars.<name>.optional`: without its credentials it is not set up for this
+    /// person, and a call is refused as that before the sidecar is asked anything
+    optional: bool,
     vars: Vars,
     audit: Arc<Audit>,
     /// The checked `/describe`. Not kept when reading or checking it fails: the sidecar may simply
@@ -667,6 +670,7 @@ impl CommandSidecar {
             socket: socket.to_path_buf(),
             declared,
             credentials,
+            optional: false,
             vars,
             audit,
             describe: tokio::sync::Mutex::new(None),
@@ -707,7 +711,8 @@ impl CommandSidecar {
             credentials,
             vars,
             audit,
-        );
+        )
+        .optional(s.optional);
         let Some(kind) = s.kind_name().and_then(super::builtin::kind) else {
             return sidecar;
         };
@@ -749,6 +754,54 @@ impl CommandSidecar {
                 .map(|r| r.map(Arc::new))
                 .map_err(|e| format!("relay.sidecars.{name}.redact: {e}"));
         sidecar
+    }
+
+    /// #894: an optional sidecar (`relay.sidecars.<name>.optional`), which a person without its
+    /// credentials does not use.
+    pub fn optional(mut self, optional: bool) -> Self {
+        self.optional = optional;
+        self
+    }
+
+    /// #894: an optional sidecar with a credential that has no value is not set up for this
+    /// person: a call is refused as that, naming what sets it up, before the sidecar is asked
+    /// anything (its plugin may not be running at all). `None` for any other sidecar, whose
+    /// missing credential is said where the call needs it.
+    pub fn refuse_unset(&self) -> Option<ApiError> {
+        if !self.optional {
+            return None;
+        }
+        let unset: Vec<&str> = self
+            .credentials
+            .values()
+            .filter(|k| self.vars.state(k) == State::Missing)
+            .map(String::as_str)
+            .collect();
+        if unset.is_empty() {
+            return None;
+        }
+        Some(ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: format!(
+                "the {} sidecar is not set up: it is optional, and {} not set for this person; the operator sets it on the host running docker: {}",
+                self.name,
+                match unset.as_slice() {
+                    [k] => format!("{{{k}}} is"),
+                    ks => format!(
+                        "{} are",
+                        ks.iter()
+                            .map(|k| format!("{{{k}}}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                },
+                unset
+                    .iter()
+                    .map(|k| format!("sgw var set {k}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        })
     }
 
     /// #715: the redact rules this sidecar's replies are masked with, `None` when off.

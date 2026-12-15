@@ -520,6 +520,7 @@ sgw var set --secret corp/token   # write-only: it can be replaced, not read bac
 - Only the value may be a `{name}`. `{opt}` for a whole `Key=Value`, or `{name}` in the option's name, is refused at load.
 - A value placed in an ssh option may hold only `[A-Za-z0-9._@:,/-]`, and the option is checked again once it is filled in.
 - `sgw login` asks for every value the config refers to that is missing. With the store locked or a value missing, the upstream is not connected, and the error says which command to run.
+- 0.3.4+ (#894): a credential only optional sidecars (`relay.sidecars.<name>.optional: true`) name may stay missing: `sgw login` lets an empty answer skip it, and `sgw check` only warns. See [docs/sidecar-protocol.md](../docs/sidecar-protocol.md#configuration).
 - `sgw check` shows `{bastion}: set` / `missing` / `locked`, never the value.
 - `relay.signing_key.fingerprint` may be one `{name}` (`"{signing_key}"`), checked as a fingerprint once it is read (#859).
 - A value set with `--secret`, and the proxy password always, is refused by `sgw var get`. It stays a secret when replaced, until `sgw var delete`. This keeps it off the operator's terminal; the gateway still reads it to use it, so it does not hide it from whoever controls the host.

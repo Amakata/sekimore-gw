@@ -23,6 +23,7 @@ Redmine のサービスは、0.3.x では動くが**非推奨で 0.4.0 で廃止
      sidecars:
        redmine:
          plugin: redmine                       # socket and resources: the plugin's own (#743)
+         # optional: true                     # 0.3.4+: 使う人が一部だけのとき (docs/sidecar-protocol.md)
          host: redmine.example.com
          # path: /redmine                     # サブ URI の下で動かしているとき
          # timezone: Asia/Tokyo               # 日付を読むタイムゾーン（既定は UTC）

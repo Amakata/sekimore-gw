@@ -950,6 +950,11 @@ pub struct SidecarConfig {
     /// in the secret store (`"{notes/api_key}"`). A forge relay gets the upstream token instead
     #[serde(default)]
     pub credentials: BTreeMap<String, String>,
+    /// #894: a command sidecar only some people on the project use. A credential it alone refers
+    /// to may have no value: `sgw login` lets the person skip it, `sgw check` warns instead of
+    /// failing, and a call to the sidecar is refused as not set up. Off by default
+    #[serde(default)]
+    pub optional: bool,
     /// #595: a command sidecar built into the gateway's image (`echo`; later `redmine`,
     /// `confluence`, `jira`), run as `sekimore-relay sidecar <kind> --name <name>`. Only a
     /// built-in's commands may act on a target
@@ -1111,7 +1116,7 @@ impl SidecarConfig {
                     if self.builtin.is_some() {
                         "; a setting the gateway does not know is taken with plugin: <kind> (builtin's newer spelling) only"
                     } else {
-                        ", expected one of socket, resources, upstreams, credentials, builtin, plugin, host, path, deployment, timezone, attachment_max, rate, redact"
+                        ", expected one of socket, resources, upstreams, credentials, optional, builtin, plugin, host, path, deployment, timezone, attachment_max, rate, redact"
                     }
                 )));
             }
@@ -1151,6 +1156,12 @@ impl SidecarConfig {
         if !self.credentials.is_empty() {
             return Err(bad(
                 "credentials are for a command sidecar; a forge relay is given the upstream token"
+                    .to_string(),
+            ));
+        }
+        if self.optional {
+            return Err(bad(
+                "optional is for a command sidecar; a forge relay is given the upstream token, which sgw login always asks for"
                     .to_string(),
             ));
         }
@@ -2991,6 +3002,31 @@ impl Resolved {
     /// #334: the per-person values the config refers to (`{name}` in ssh_options, the proxy
     /// credential, the signing key's fingerprint and the command sidecars' credentials), each once.
     pub fn var_refs(&self) -> Vec<String> {
+        self.var_refs_with(|_| true)
+    }
+
+    /// #894: the keys only optional sidecars (`relay.sidecars.<name>.optional`) refer to, each
+    /// with the names of those sidecars. `sgw login` lets a person skip these, and `sgw check`
+    /// only warns of them. A key anything else refers to as well — an ssh option, the proxy
+    /// credential, the signing key, a sidecar that is not optional — is not one of them.
+    pub fn optional_var_refs(&self) -> BTreeMap<String, Vec<String>> {
+        let needed = self.var_refs_with(|s| !s.optional);
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, s) in self.relay.sidecars.iter().filter(|(_, s)| s.optional) {
+            for k in s.credential_refs() {
+                if !needed.contains(&k) {
+                    let names = out.entry(k).or_default();
+                    if !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// [`Self::var_refs`], with only the sidecars `sidecar` takes.
+    fn var_refs_with(&self, sidecar: impl Fn(&SidecarConfig) -> bool) -> Vec<String> {
         let mut out = crate::vars::refs(self.upstreams.iter().flat_map(|u| u.ssh_options.iter()));
         // and the proxy credential's, when `upstream_proxy_username` / `_password` name one
         if let Some(px) = &self.proxy {
@@ -3014,7 +3050,7 @@ impl Resolved {
             }
         }
         // #366: and every command sidecar's credentials
-        for s in self.relay.sidecars.values() {
+        for s in self.relay.sidecars.values().filter(|s| sidecar(s)) {
             for k in s.credential_refs() {
                 if !out.contains(&k) {
                     out.push(k);
@@ -3135,6 +3171,103 @@ mod tests {
                 .to_string();
             assert!(e.contains(says), "{sidecar}: {e}");
         }
+    }
+
+    /// #894: `optional: true` on a command sidecar makes the credentials it alone refers to ones
+    /// a person may leave without a value. One a sidecar that is not optional (or anything else)
+    /// also refers to stays needed. Misspelt, it is refused on a sidecar of one's own and taken as
+    /// a plugin's own setting (held to its schema when it connects), which leaves it needed; on a
+    /// forge relay it is refused.
+    #[test]
+    fn an_optional_sidecar_s_credentials_may_go_without_a_value() {
+        let body = |sidecars: &str| {
+            format!(
+                "allow_domains: [github.com, jira.example.com]\ndomain_handlers:\n  github.com: {{ handler: github }}\n  jira.example.com: {{ handler: https-relay }}\nrelay:\n  project:\n    name: x\n  sidecars:\n{sidecars}"
+            )
+        };
+        let notes = "    notes: { socket: /run/s/notes.sock, resources: [notes], credentials: { api_key: \"{notes/key}\", common: \"{shared/key}\" } }\n";
+        let wiki = "    wiki: { socket: /run/s/wiki.sock, resources: [wiki], optional: true, credentials: { api_key: \"{wiki/key}\", common: \"{shared/key}\" } }\n";
+        let wiki2 = "    wiki2: { socket: /run/s/wiki2.sock, resources: [wiki2], optional: true, credentials: { api_key: \"{wiki/key}\" } }\n";
+        let r = p(&body(&format!("{notes}{wiki}{wiki2}")))
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert!(r.relay.sidecars["wiki"].optional && !r.relay.sidecars["notes"].optional);
+        assert_eq!(
+            r.var_refs(),
+            vec!["notes/key", "shared/key", "wiki/key"],
+            "every key is still read and listed"
+        );
+        assert_eq!(
+            r.optional_var_refs(),
+            BTreeMap::from([(
+                "wiki/key".to_string(),
+                vec!["wiki".to_string(), "wiki2".to_string()]
+            )])
+        );
+        // alone, the shared key is optional too
+        let r = p(&body(wiki)).unwrap().resolve().unwrap();
+        assert_eq!(
+            r.optional_var_refs().keys().collect::<Vec<_>>(),
+            ["shared/key", "wiki/key"]
+        );
+        // `optional: false`, or not written: needed
+        let r = p(&body(&wiki.replace("optional: true", "optional: false")))
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert!(r.optional_var_refs().is_empty());
+
+        // misspelt on a sidecar of one's own: refused, naming the key
+        let e = p(&body(&wiki.replace("optional:", "optinal:")))
+            .unwrap()
+            .resolve()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("relay.sidecars.wiki: unknown field `optinal`")
+                && e.contains("credentials, optional, builtin"),
+            "{e}"
+        );
+        // misspelt on a plugin: its own setting, so the credential stays needed
+        let jira = "    jira: { plugin: jira, host: jira.example.com, deployment: datacenter, optinal: true, credentials: { token: \"{jira/token}\" } }\n";
+        let r = p(&body(jira)).unwrap().resolve().unwrap();
+        assert!(!r.relay.sidecars["jira"].optional);
+        assert!(r.relay.sidecars["jira"].extra.contains_key("optinal"));
+        assert!(r.optional_var_refs().is_empty());
+        assert!(!r.relay.sidecars["jira"]
+            .plugin_settings()
+            .contains_key("optional"));
+        // spelt right on a plugin: the gateway's, never sent to the plugin as a setting
+        let r = p(&body(&jira.replace("optinal:", "optional:")))
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert!(r.relay.sidecars["jira"].optional);
+        assert!(!r.relay.sidecars["jira"]
+            .plugin_settings()
+            .contains_key("optional"));
+        assert_eq!(
+            r.optional_var_refs().keys().collect::<Vec<_>>(),
+            ["jira/token"]
+        );
+        // not a boolean
+        assert!(p(&body(
+            &wiki.replace("optional: true", "optional: sometimes")
+        ))
+        .is_err());
+        // a forge relay has no credentials of its own to go without
+        let e = p(&body(
+            "    github: { socket: /run/s/github.sock, resources: [pr], optional: true }\n",
+        ))
+        .unwrap()
+        .resolve()
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("relay.sidecars.github: optional is for a command sidecar"),
+            "{e}"
+        );
     }
 
     /// #366: a command sidecar names resources of its own and takes its credentials from the
