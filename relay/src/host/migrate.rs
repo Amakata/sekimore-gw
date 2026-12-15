@@ -848,8 +848,8 @@ const COMPOSE_HEADER: &str = "# Moved here from sgw's compose files by `sgw upda
 /// The compose file or devcontainer.json at `path` as the template the project was given had it
 /// (`history::given_template`), its pins taken off (`normalized`). sgw.toml is in the
 /// workspace, and dev can name another release with its sha. That moves what is listed as the
-/// project's, which the operator reads before `--apply`; it reaches nothing compose.local.yml,
-/// which dev can write anyway, does not.
+/// project's, which the operator reads before `--apply`; it reaches nothing compose.local.yml
+/// and devcontainer.local.json, which dev can write anyway, do not.
 fn baseline(path: &str, recorded: Option<&super::sgwtoml::SgwToml>) -> Option<String> {
     super::history::given_template(path, recorded).map(|t| normalized(&t))
 }

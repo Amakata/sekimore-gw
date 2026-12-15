@@ -7042,15 +7042,7 @@ fn migrate_apply_writes_the_project_s_files_once_compose_agrees() {
     let (code, stdout, stderr) = migrate(
         &f,
         &dir,
-        &[
-            "update",
-            "--apply",
-            "--offline",
-            "--to",
-            env!("CARGO_PKG_VERSION"),
-            "--yes",
-            "--accept-local",
-        ],
+        &["update", "--apply", "--offline", "--accept-local"],
         &[],
     );
     assert_eq!(code, Some(0), "{stdout}{stderr}");
