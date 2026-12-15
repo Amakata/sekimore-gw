@@ -12755,8 +12755,10 @@ fn migrate_reads_a_0_2_project_against_the_0_2_template_it_was_given() {
     ] {
         assert!(stdout.contains(want), "missing {want:?} in {stdout}");
     }
-    assert!(!stdout.contains("can't tell"), "{stdout}");
+    assert!(!stdout.contains("does not say which template"), "{stdout}");
     assert!(!stdout.contains("dockerComposeFile"), "{stdout}");
+    // those five, and nothing of sgw's with them
+    assert_eq!(moved_lines(&stdout), 5, "{stdout}");
 
     let take = [
         "update",
@@ -12768,14 +12770,27 @@ fn migrate_reads_a_0_2_project_against_the_0_2_template_it_was_given() {
     ];
     let (code, stdout, stderr) = real_cmd(&f, &docker, &take);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
-    println!("{stdout}");
     assert!(!stdout.contains("NOT moved this time"), "{stdout}");
     assert!(!stdout.contains("stays an edit"), "{stdout}");
+    // the five, the Dockerfile, and the two taken: compose.local.yml has those keys alone
+    assert_eq!(moved_lines(&stdout), 6, "{stdout}");
+    assert_eq!(
+        stdout.matches("— yours moved (--take-mine)").count(),
+        2,
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "  .devcontainer/compose.local.yml: 19 lines — services.dev.build, \
+             services.dev.volumes, services.dev.environment, services.dev.env_file, \
+             services.sekimore-gw.ports, volumes.gateway-data.name\n"
+        ),
+        "{stdout}"
+    );
     let mut apply = take.to_vec();
     apply.push("--apply");
     let (code, stdout, stderr) = real_cmd(&f, &docker, &apply);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
-    println!("{stdout}");
     assert!(
         stdout.contains("docker compose config: the settings are the same"),
         "{stdout}"
@@ -12794,8 +12809,18 @@ fn migrate_reads_a_0_2_project_against_the_0_2_template_it_was_given() {
     assert!(dcj.contains("compose.local.yml"), "{dcj}");
     assert!(dcj.contains("\"name\": \"example | Dev\""), "{dcj}");
 
-    // then the tags and sgw's other files, as the output says (the name the operator read
-    // above, accepted as a terminal would ask), to this version as the registry has it
+    // then the tags and sgw's other files, as UPGRADING (0.3.2) has it: `update --apply
+    // --force` (the name the operator read above accepted as a terminal would ask), to this
+    // version as the registry has it. Nothing of sgw's is an edit now, so --force overwrites
+    // nothing of the project's: its own files are left as --migrate wrote them
+    let own: Vec<(&str, String)> = [
+        "compose.local.yml",
+        "devcontainer.local.json",
+        "Dockerfile.local",
+    ]
+    .into_iter()
+    .map(|n| (n, std::fs::read_to_string(dc.join(n)).unwrap()))
+    .collect();
     let registry = fake_registry(leak_tags(vec![
         "0.2.86".into(),
         env!("CARGO_PKG_VERSION").to_string(),
@@ -12805,6 +12830,7 @@ fn migrate_reads_a_0_2_project_against_the_0_2_template_it_was_given() {
             "--no-tty",
             "update",
             "--apply",
+            "--force",
             "--to",
             env!("CARGO_PKG_VERSION"),
             "--yes",
@@ -12838,6 +12864,10 @@ fn migrate_reads_a_0_2_project_against_the_0_2_template_it_was_given() {
     let (code, stdout, stderr) = update(Some(&id));
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     assert!(!stdout.contains("edited"), "{stdout}");
+    assert!(!stdout.contains("overwritten"), "{stdout}");
+    for (n, text) in &own {
+        assert_eq!(&std::fs::read_to_string(dc.join(n)).unwrap(), text, "{n}");
+    }
     // the stack as Dev Containers starts it: this version's files, the project's settings
     let v = listed_config(&docker, &dc);
     assert_eq!(
@@ -12872,8 +12902,62 @@ fn migrate_reads_a_0_2_project_against_the_0_2_template_it_was_given() {
             env!("CARGO_PKG_VERSION")
         )
     );
-    let (_, stdout, _) = real_cmd(&f, &docker, &["update", "--offline"]);
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--offline"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
     assert!(!stdout.contains("edited"), "{stdout}");
+}
+
+/// The lines of a `--migrate` plan that say a change moved.
+fn moved_lines(said: &str) -> usize {
+    said.lines().filter(|l| l.ends_with("— moved")).count()
+}
+
+/// #888: 0.2's `update --apply` left `<file>.sgw-new` beside a file it did not overwrite, and
+/// recorded the new template's sha all the same: the file is not that template with the
+/// project's edits, so it is not read against it. Nothing of it moves, and the output says why
+/// and what to do; devcontainer.json, with nothing beside it, is still read against 0.2.86's.
+#[test]
+fn migrate_does_not_read_a_file_with_an_unmerged_sgw_new_against_the_recorded_template() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    project_0286_edited(&f);
+    let dc = f.project.join(".devcontainer");
+    std::fs::write(
+        dc.join("docker-compose.yml.sgw-new"),
+        std::fs::read_to_string(format!("{FIXTURE_0286}/.devcontainer/docker-compose.yml"))
+            .unwrap(),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(
+            "  .devcontainer/docker-compose.yml: read against this version's template, not the \
+             one sgw.toml records: an unmerged .devcontainer/docker-compose.yml.sgw-new from \
+             0.2's sgw update is beside it. Merge it into .devcontainer/docker-compose.yml or \
+             delete it, then run sgw update --migrate again\n"
+        ),
+        "{stdout}"
+    );
+    for key in [
+        "services.dev.env_file",
+        "services.dev.environment.AWS_REGION",
+        "volumes.gateway-data.name",
+    ] {
+        assert!(
+            stdout.contains(&format!(
+                "{key}: NOT moved: sgw.toml does not say which template"
+            )),
+            "{key}: {stdout}"
+        );
+    }
+    assert!(
+        stdout.contains(".devcontainer/docker-compose.yml stays an edit"),
+        "{stdout}"
+    );
+    // only the name moves
+    assert_eq!(moved_lines(&stdout), 1, "{stdout}");
+    assert!(stdout.contains("      name: changed — moved\n"), "{stdout}");
 }
 
 // ---- #790: docker by a fixed path, its plugins from trusted directories only ------------------
