@@ -28,9 +28,11 @@
 //!   that the project's files and the baseline under the new compose.local.yml give the same
 //!   settings, but for those listed (`Kind::expected`), that what it writes loads and has each
 //!   conflict taken as the project's files do, before it writes anything.
-//! - devcontainer.json: the JSON difference goes to `devcontainer.local.json` (merged in by
-//!   `local::generate`, which adds to lists and has no removal): additions and changes move,
-//!   removals and what the file may not set (`local::allowed_part`) are listed.
+//! - devcontainer.json: the JSON difference from the template the project was given (a 0.2
+//!   release's, #888; this version's when sgw.toml does not say) goes to
+//!   `devcontainer.local.json` (merged in by `local::generate`, which adds to lists and has no
+//!   removal): additions and changes move, removals and what the file may not set
+//!   (`local::allowed_part`) are listed.
 //! - Dockerfile: any difference moves the whole file to `Dockerfile.local`, its base `FROM`
 //!   becoming `ARG SGW_BASE` / `FROM ${SGW_BASE}`, selected in `compose.local.yml`. While
 //!   docker-compose.yml, which sets SGW_BASE, is not moved, it waits, and the rest moves (#874).
@@ -843,13 +845,13 @@ const DOCKERFILE_KEYS: [&str; 4] = ["services", "dev", "build", "dockerfile"];
 /// The first lines of a compose.local.yml `--migrate` wrote from a comment-only one.
 const COMPOSE_HEADER: &str = "# Moved here from sgw's compose files by `sgw update --migrate` (#741). sgw never writes\n# this file again. docs/template.md: what goes here.\n";
 
-/// The compose file at `path` as the template the project was given had it
+/// The compose file or devcontainer.json at `path` as the template the project was given had it
 /// (`history::given_template`), its pins taken off (`normalized`). sgw.toml is in the
 /// workspace, and dev can name another release with its sha. That moves what is listed as the
 /// project's, which the operator reads before `--apply`; it reaches nothing compose.local.yml,
 /// which dev can write anyway, does not.
 fn baseline(path: &str, recorded: Option<&super::sgwtoml::SgwToml>) -> Option<String> {
-    super::history::given_template(path, recorded).map(normalized)
+    super::history::given_template(path, recorded).map(|t| normalized(&t))
 }
 
 /// `keys` taken out of a compose fragment, and the maps left empty by it.
@@ -1237,15 +1239,22 @@ pub fn plan(
                 plan.moves.push((path, local::COMPOSE_LOCAL, notes));
             }
             local::DEVCONTAINER_JSON => {
-                let (b, c) = match (local::parse_jsonc(tpl), local::parse_jsonc(&cur)) {
-                    (Ok(b), Ok(c)) => (b, c),
-                    (_, Err(e)) | (Err(e), _) => {
+                // #888: the project's edit is the difference from the template it was given (a
+                // 0.2 release's), or from this version's when sgw.toml does not say
+                let old = baseline(path, recorded);
+                let (b, given, c) = match (
+                    local::parse_jsonc(tpl),
+                    local::parse_jsonc(old.as_deref().unwrap_or(tpl)),
+                    local::parse_jsonc(&cur),
+                ) {
+                    (Ok(b), Ok(g), Ok(c)) => (b, g, c),
+                    (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => {
                         plan.blocked.push(format!("{path}: {e}"));
                         continue;
                     }
                 };
                 let mut notes = Vec::new();
-                let d = json_diff(&b, &c, &mut Vec::new(), &mut notes);
+                let d = json_diff(&given, &c, &mut Vec::new(), &mut notes);
                 let mut merged = match local_text {
                     Some(text) => match local::parse_jsonc(text) {
                         Ok(v) => v,

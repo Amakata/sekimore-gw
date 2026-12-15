@@ -7042,7 +7042,15 @@ fn migrate_apply_writes_the_project_s_files_once_compose_agrees() {
     let (code, stdout, stderr) = migrate(
         &f,
         &dir,
-        &["update", "--apply", "--offline", "--accept-local"],
+        &[
+            "update",
+            "--apply",
+            "--offline",
+            "--to",
+            env!("CARGO_PKG_VERSION"),
+            "--yes",
+            "--accept-local",
+        ],
         &[],
     );
     assert_eq!(code, Some(0), "{stdout}{stderr}");
@@ -12623,6 +12631,257 @@ fn init_reserves_the_name_for_its_directory_until_the_directory_is_gone() {
     // removed, as the message says: init runs again
     std::fs::remove_file(&rec).unwrap();
     ok(&g, &["--force", "--name", "web-g"]);
+}
+
+// ---- #888: a 0.2 project's edits read against the 0.2 template it was given -------------------
+
+/// The project template as v0.2.86 shipped it, byte for byte (tests/fixtures/project-0.2.86).
+const FIXTURE_0286: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/project-0.2.86");
+
+/// A project 0.2.86's `sgw init` wrote: its ten files, `.env`, and sgw.toml as 0.2.86 renders
+/// it (one `version`, the sha of each file as written). No record on this host: 0.2 kept none.
+fn project_0286(f: &Fixture) {
+    use std::os::unix::fs::PermissionsExt;
+    let dc = f.project.join(".devcontainer");
+    std::fs::remove_dir_all(&dc).unwrap();
+    let mut shas = Vec::new();
+    let mut dirs = vec![PathBuf::from(FIXTURE_0286)];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+                continue;
+            }
+            let rel = p
+                .strip_prefix(FIXTURE_0286)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let text = std::fs::read_to_string(&p).unwrap();
+            let to = f.project.join(&rel);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::write(&to, &text).unwrap();
+            let mode = if rel.ends_with(".sh") { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(mode)).unwrap();
+            shas.push(format!("\"{rel}\" = \"{}\"\n", sha(&text)));
+        }
+    }
+    assert_eq!(shas.len(), 10, "{shas:?}");
+    shas.sort();
+    std::fs::write(dc.join(".env"), "DEVCONTAINER_ID=sample\n").unwrap();
+    std::fs::write(
+        f.project.join("sgw.toml"),
+        format!(
+            "# Written by sgw init and sgw update: the sha256 of each template file as sgw wrote it, so\n\
+             # update can tell a file you edited from one a new version changes. Do not edit.\n\
+             version = \"0.2.86\"\n\n[files]\n{}",
+            shas.concat()
+        ),
+    )
+    .unwrap();
+}
+
+/// `path` in the project with `from` made `to`.
+fn edit_file(f: &Fixture, path: &str, from: &str, to: &str) {
+    let p = f.project.join(path);
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert!(text.contains(from), "{path}: {from}");
+    std::fs::write(&p, text.replacen(from, to, 1)).unwrap();
+}
+
+/// A 0.2.86 project with the edits a project makes: the gateway's port, an env_file, a mount and
+/// two variables of dev's, the gateway volume's name, the Dockerfile and the devcontainer name.
+fn project_0286_edited(f: &Fixture) {
+    project_0286(f);
+    let compose = ".devcontainer/docker-compose.yml";
+    edit_file(f, compose, "\"8080:8080\"", "\"127.0.0.1:8090:8080\"");
+    edit_file(
+        f,
+        compose,
+        "    env_file:\n      - .env\n",
+        "    env_file:\n      - .env\n      - .env.example\n",
+    );
+    edit_file(
+        f,
+        compose,
+        "      - ..:/workspace:cached\n",
+        "      - ..:/workspace:cached\n      - ../.devcontainer/.aws/:/home/vscode/.aws/\n",
+    );
+    edit_file(
+        f,
+        compose,
+        "      - NODE_OPTIONS=--max-old-space-size=4096\n",
+        "      - NODE_OPTIONS=--max-old-space-size=4096\n      - CLAUDE_CODE_USE_BEDROCK=1\n      - AWS_REGION=us-east-1\n",
+    );
+    edit_file(
+        f,
+        compose,
+        "    name: gateway-data-${DEVCONTAINER_ID}\n",
+        "    name: gateway-data-example-${DEVCONTAINER_ID}\n",
+    );
+    edit_file(
+        f,
+        ".devcontainer/Dockerfile",
+        "FROM ghcr.io/amakata/sgw-devcontainer-base:0.2.86\n",
+        "FROM ghcr.io/amakata/sgw-devcontainer-base:0.2.86\nRUN echo example > /etc/example\n",
+    );
+    edit_file(
+        f,
+        ".devcontainer/devcontainer.json",
+        "\"sgw-sample | Secure Dev Environment\"",
+        "\"example | Dev\"",
+    );
+    let dc = f.project.join(".devcontainer");
+    std::fs::write(dc.join(".env.example"), "EXAMPLE=1\n").unwrap();
+    std::fs::create_dir_all(dc.join(".aws")).unwrap();
+}
+
+/// #888: each edit of a 0.2.86 project is told from sgw's by 0.2.86's template: what only the
+/// project changed moves, what sgw changed too is a conflict to take, and with both taken
+/// `--apply` moves everything, the Dockerfile included; the real Compose then has the project's
+/// settings over this version's files.
+#[test]
+fn migrate_reads_a_0_2_project_against_the_0_2_template_it_was_given() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    project_0286_edited(&f);
+    let dc = f.project.join(".devcontainer");
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    println!("{stdout}");
+    for want in [
+        "      services.dev.env_file: added — moved\n",
+        "      ⚠ services.dev.volumes./home/vscode/.aws: added — moved\n",
+        "      services.dev.environment.CLAUDE_CODE_USE_BEDROCK: added — moved\n",
+        "      services.dev.environment.AWS_REGION: added — moved\n",
+        "      services.sekimore-gw.ports: changed by you and by sgw since — NOT moved",
+        "      ⚠ volumes.gateway-data.name: changed by you and by sgw since — NOT moved",
+        "      To keep yours: sgw update --migrate --take-mine services.sekimore-gw.ports --take-mine volumes.gateway-data.name --apply",
+        "  .devcontainer/devcontainer.json → .devcontainer/devcontainer.local.json\n      name: changed — moved\n",
+    ] {
+        assert!(stdout.contains(want), "missing {want:?} in {stdout}");
+    }
+    assert!(!stdout.contains("can't tell"), "{stdout}");
+    assert!(!stdout.contains("dockerComposeFile"), "{stdout}");
+
+    let take = [
+        "update",
+        "--migrate",
+        "--take-mine",
+        "services.sekimore-gw.ports",
+        "--take-mine",
+        "volumes.gateway-data.name",
+    ];
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &take);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    println!("{stdout}");
+    assert!(!stdout.contains("NOT moved this time"), "{stdout}");
+    assert!(!stdout.contains("stays an edit"), "{stdout}");
+    let mut apply = take.to_vec();
+    apply.push("--apply");
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &apply);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    println!("{stdout}");
+    assert!(
+        stdout.contains("docker compose config: the settings are the same"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Next: sgw update --apply"), "{stdout}");
+    let dockerfile = std::fs::read_to_string(dc.join("Dockerfile.local")).unwrap();
+    assert!(
+        dockerfile.contains("ARG SGW_BASE\n")
+            && dockerfile.contains("FROM ${SGW_BASE}\nRUN echo example > /etc/example\n"),
+        "{dockerfile}"
+    );
+    assert!(std::fs::read_to_string(dc.join("devcontainer.local.json"))
+        .unwrap()
+        .contains("example | Dev"));
+    let dcj = std::fs::read_to_string(dc.join("devcontainer.json")).unwrap();
+    assert!(dcj.contains("compose.local.yml"), "{dcj}");
+    assert!(dcj.contains("\"name\": \"example | Dev\""), "{dcj}");
+
+    // then the tags and sgw's other files, as the output says (the name the operator read
+    // above, accepted as a terminal would ask), to this version as the registry has it
+    let registry = fake_registry(leak_tags(vec![
+        "0.2.86".into(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    ]));
+    let update = |approve: Option<&str>| {
+        let mut args = vec![
+            "--no-tty",
+            "update",
+            "--apply",
+            "--to",
+            env!("CARGO_PKG_VERSION"),
+            "--yes",
+            "--accept-local",
+        ];
+        if let Some(id) = approve {
+            args.extend(["--approve", id]);
+        }
+        let out = sgw(&f, &args)
+            .env("SGW_REGISTRY_URL", &registry)
+            .env("FAKE_REAL_DOCKER", &docker)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&out);
+        (out.status.code(), stdout, stderr)
+    };
+    // the gateway volume's own name is a setting that weakens isolation: the host approves it
+    let (code, stdout, stderr) = update(None);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    let said = format!("{stdout}{stderr}");
+    assert!(
+        said.contains("+ sekimore-gw volumes {\"definition\":{\"name\":\"gateway-data-example-"),
+        "{said}"
+    );
+    let id = said
+        .split("--approve ")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .unwrap()
+        .to_string();
+    let (code, stdout, stderr) = update(Some(&id));
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(!stdout.contains("edited"), "{stdout}");
+    // the stack as Dev Containers starts it: this version's files, the project's settings
+    let v = listed_config(&docker, &dc);
+    assert_eq!(
+        v["services"]["sekimore-gw"]["ports"],
+        serde_json::json!([{"mode":"ingress","host_ip":"127.0.0.1","target":8080,"published":"8090","protocol":"tcp"}])
+    );
+    assert_eq!(
+        v["services"]["sekimore-gw"]["image"],
+        format!("ghcr.io/amakata/sekimore-gw:{}", env!("CARGO_PKG_VERSION"))
+    );
+    let name = v["volumes"]["gateway-data"]["name"].as_str().unwrap();
+    assert!(name.starts_with("gateway-data-example-"), "{name}");
+    let dev = &v["services"]["dev"];
+    assert_eq!(dev["environment"]["CLAUDE_CODE_USE_BEDROCK"], "1", "{dev}");
+    assert_eq!(dev["environment"]["AWS_REGION"], "us-east-1", "{dev}");
+    assert_eq!(dev["environment"]["EXAMPLE"], "1", "{dev}");
+    assert_eq!(dev["environment"]["PNPM_HOME"], "/pnpm-store", "{dev}");
+    assert!(
+        dev["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["target"] == "/home/vscode/.aws"
+                && m["source"] == dc.join(".aws").to_str().unwrap()),
+        "{dev}"
+    );
+    assert_eq!(dev["build"]["dockerfile"], "Dockerfile.local");
+    assert_eq!(
+        dev["build"]["args"]["SGW_BASE"],
+        format!(
+            "ghcr.io/amakata/sgw-devcontainer-base:{}",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    let (_, stdout, _) = real_cmd(&f, &docker, &["update", "--offline"]);
+    assert!(!stdout.contains("edited"), "{stdout}");
 }
 
 // ---- #790: docker by a fixed path, its plugins from trusted directories only ------------------

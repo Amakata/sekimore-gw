@@ -22,7 +22,9 @@ of the same tag) and, later, the `sgw` binaries. One version number, `relay/Carg
    at its tag) to `relay/templates/history/<previous>/` and add it to `RELEASES` in
    `relay/src/host/history.rs`: the approvals' baseline and `sgw update --migrate` read a project
    that release wrote by it. `history.rs`'s tests fail until every 0.3 release in the changelog
-   but the new one is there
+   but the new one is there. A 0.2 release goes to `relay/templates/history/0.2/` on `next` once it
+   is out (#888): its three files' shas in `tags.sha256`, `PATCHES_0_2` up to it, and a file of its
+   own in `FILES_0_2` only where it differs beyond its pins
 4. Run the checks that read what a release pull request changes, then open it:
    ```
    (cd tools && cargo test --locked)                       # pins, changelog, UPGRADING, release tags
