@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2 -->
+<!-- reviewed-up-to: 0.3.3 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -76,7 +76,8 @@
 | 0.3.2-beta.13 | 下の 0.3.2-beta.14。**`relay.project.permissions` に無いサイドカーの操作を書いているときだけ: 先に `sgw check` を実行する** |
 | 0.3.2-beta.14 – 0.3.2-beta.17 | なし。`sgw update --apply`（変更は下の 0.3.2 の節にある） |
 | 0.3.2-beta.18 | なし。0.3.2 は 0.3.2-beta.18 の版番号を正式なものにしただけ。`sgw update --apply` |
-| 0.3.1、または 0.2.x から 0.3.2 へ | 下の 0.3.2。**全員: `sgw update --migrate`、次に `--migrate --apply`（求められたら `--take-mine`）、次に `sgw update --apply --force`、最後に Rebuild Container** |
+| 0.3.2 | なし。0.3.3 は修正だけ。`sgw update --apply` |
+| 0.3.1、または 0.2.x から 0.3.2 または 0.3.3 へ | 下の 0.3.2。**全員: `sgw update --migrate`、次に `--migrate --apply`（求められたら `--take-mine`）、次に `sgw update --apply --force`、最後に Rebuild Container** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1533,7 +1534,7 @@ sgw のサイドカーの変更すべて、ほかのサービスではプロジ�
 
 手順。0.2.x のプロジェクトは先に 0.3 へ移す（上の「0.2 から 0.3 へ」。0.2.88 からは `sgw update --apply --to 0.3` が 0.3 の `sgw` を入れる）。そのあと:
 
-1. 0.3.2 の `sgw` をホームの外に入れ（`sgw self-update`、または [README](README.ja.md) の install の行）、`sgw --version` で確かめる
+1. 最新の `sgw`（0.3.3 以降。0.2.x のプロジェクトを渡された 0.2 の雛形に照らして読むのは、これだけ）をホームの外に入れ（`sgw self-update`、または [README](README.ja.md) の install の行）、`sgw --version` で確かめる
 2. `sgw update --migrate`: 自分のファイルに何が移り、何が移らないか。⚠（ゲートウェイ、ネットワーク、権限）の行を読む
 3. `sgw update --migrate --apply`: 自分のファイル（`compose.local.yml` など）を書き、変更を sgw のファイルから外す。あなたと sgw の両方が変えたキーは、あなたの値を残す行つきで示される。書くには `--take-mine <path>` を足す。ファイルが編集のまま残るあいだは `--migrate` をもう一度実行する
 4. `sgw update --apply --force`: sgw のファイルが 0.3.2 のものになり、pin が動く（変更を手や `--migrate` で移したので `--force`）

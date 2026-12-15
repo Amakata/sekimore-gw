@@ -12,6 +12,14 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.3 (2026-12-15)
+
+A patch release of the 0.3 line. Nothing to change when you upgrade: `sgw update --apply`. A 0.2.x project moving to 0.3 takes 0.3.3's `sgw` for `--migrate`.
+
+### Fix
+
+- `sgw update --migrate` reads a 0.2 project against the 0.2 template it was given, so its own edits move into `compose.local.yml` instead of all being listed as possibly sgw's (#889)
+
 ## 0.3.2 (2026-12-14)
 
 The release of the 0.3 line since 0.3.1 and 0.2.x: it is 0.3.2-beta.18 with its final version number, and the beta sections below say what each step changed. Coming from 0.3.1 or 0.2.x, follow UPGRADING (0.3.2): `sgw update --migrate`, then `--migrate --apply`, then `sgw update --apply --force`, then Rebuild Container.

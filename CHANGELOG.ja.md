@@ -11,6 +11,14 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.3（2026-12-15）
+
+0.3 系列のパッチリリース。上げるときに変えるものはない: `sgw update --apply`。0.2.x のプロジェクトを 0.3 へ移すときは、`--migrate` に 0.3.3 の `sgw` を使う。
+
+### Fix
+
+- `sgw update --migrate` が 0.2 のプロジェクトを、渡された 0.2 の雛形に照らして読む。自分の変更は `compose.local.yml` に移り、すべてが「sgw のものかもしれない」と並ぶことはなくなった (#889)
+
 ## 0.3.2（2026-12-14）
 
 0.3.1 と 0.2.x 以後の 0.3 系列のリリース。0.3.2-beta.18 の版番号を正式なものにしたもので、各段階の変更は下のベータの節にある。0.3.1 または 0.2.x から上げるときは UPGRADING の 0.3.2 に従う: `sgw update --migrate`、`--migrate --apply`、`sgw update --apply --force`、Rebuild Container の順。
