@@ -63,6 +63,7 @@ const RELEASES: &[(&str, &str, &str)] = &[
     release!("0.3.2-beta.17"),
     release!("0.3.2-beta.18"),
     release!("0.3.2"),
+    release!("0.3.3"),
 ];
 
 macro_rules! v0_2 {

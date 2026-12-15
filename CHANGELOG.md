@@ -12,6 +12,15 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.4 (2026-12-15)
+
+A patch release of the 0.3 line. Nothing to change when you upgrade: `sgw update --apply`. A sidecar only some people use can now say `optional: true`.
+
+### Enhancement
+
+- `relay.sidecars.<name>.optional: true`: a person without that sidecar's credential skips it at `sgw login` (GitHub still works), `sgw check` warns and exits 0, and a call is refused as not set up (#895)
+- `project list --archived` / `--include-archived`, and `project archive` / `unarchive`: archived board items can be listed and moved (#891)
+
 ## 0.3.3 (2026-12-15)
 
 A patch release of the 0.3 line. Nothing to change when you upgrade: `sgw update --apply`. A 0.2.x project moving to 0.3 takes 0.3.3's `sgw` for `--migrate`.

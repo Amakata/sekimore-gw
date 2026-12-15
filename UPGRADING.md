@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.3 -->
+<!-- reviewed-up-to: 0.3.4 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -77,7 +77,7 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.2-beta.13 | [0.3.2-beta.14](#032-beta14-an-unknown-action-in-a-project-wide-sidecar-key-is-refused-prerelease), **only if `relay.project.permissions` names a sidecar action that does not exist: run `sgw check` first** |
 | 0.3.2-beta.14 – 0.3.2-beta.17 | Nothing: `sgw update --apply` (they are in the 0.3.2 section below) |
 | 0.3.2-beta.18 | Nothing: 0.3.2 is 0.3.2-beta.18 with its final version number. `sgw update --apply` |
-| 0.3.2 | Nothing: 0.3.3 is a fix. `sgw update --apply` |
+| 0.3.2 – 0.3.3 | Nothing: 0.3.3 is a fix. `sgw update --apply` |
 | 0.3.1, or 0.2.x moving to 0.3.2 or 0.3.3 | [0.3.2](#032-from-031-or-02x), **everyone: `sgw update --migrate`, then `--migrate --apply` (`--take-mine` when asked), then `sgw update --apply --force`, then Rebuild Container** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to

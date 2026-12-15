@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.3 -->
+<!-- reviewed-up-to: 0.3.4 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -76,7 +76,7 @@
 | 0.3.2-beta.13 | 下の 0.3.2-beta.14。**`relay.project.permissions` に無いサイドカーの操作を書いているときだけ: 先に `sgw check` を実行する** |
 | 0.3.2-beta.14 – 0.3.2-beta.17 | なし。`sgw update --apply`（変更は下の 0.3.2 の節にある） |
 | 0.3.2-beta.18 | なし。0.3.2 は 0.3.2-beta.18 の版番号を正式なものにしただけ。`sgw update --apply` |
-| 0.3.2 | なし。0.3.3 は修正だけ。`sgw update --apply` |
+| 0.3.2 – 0.3.3 | なし。0.3.3 は修正だけ。`sgw update --apply` |
 | 0.3.1、または 0.2.x から 0.3.2 または 0.3.3 へ | 下の 0.3.2。**全員: `sgw update --migrate`、次に `--migrate --apply`（求められたら `--take-mine`）、次に `sgw update --apply --force`、最後に Rebuild Container** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
