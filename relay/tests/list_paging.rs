@@ -1247,6 +1247,11 @@ async fn archived_and_live_items_mixed() {
             Some("LibOrg/awesome-lib#1 PVTI_big1  Status: Todo  item 1")
         );
         assert_eq!(archived_states(&f.recorder), [None]);
+        let live_query = recorded(&f.recorder)
+            .into_iter()
+            .find_map(|c| c.body.get("query")?.as_str().map(str::to_string))
+            .unwrap();
+        assert!(!live_query.contains("isArchived"), "{live_query}");
 
         // both, a page of 6 and then the rest: only the archived lines are marked
         let (code, out, err) = run(

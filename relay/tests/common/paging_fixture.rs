@@ -106,6 +106,7 @@ pub fn graphql(path: &str, body: &Value) -> Option<(StatusCode, Value)> {
             vec!["NOT_ARCHIVED".into()]
         };
         let archived = |number: usize| every != 0 && number % every == 0;
+        let asks_archived = query.contains("isArchived");
         let picked: Vec<usize> = (1..=n)
             .filter(|&k| {
                 let state = if archived(k) {
@@ -124,15 +125,20 @@ pub fn graphql(path: &str, body: &Value) -> Option<(StatusCode, Value)> {
             .map(|&k| {
                 let number = k as u64;
                 let status = if number % 2 == 0 { "Done" } else { "Todo" };
-                json!({"id": format!("PVTI_big{number}"), "type": "ISSUE",
-                    "updatedAt": stamp(number), "isArchived": archived(k),
+                let mut node = json!({"id": format!("PVTI_big{number}"), "type": "ISSUE",
+                    "updatedAt": stamp(number),
                     "content": {"number": number, "title": format!("item {number}"),
                         "repository": {"nameWithOwner": "LibOrg/awesome-lib"},
                         "issueState": "OPEN", "updatedAt": stamp(number),
                         "assignees": {"nodes": []}, "milestone": null, "labels": {"nodes": []}},
                     "fieldValues": {"nodes": [
                         {"__typename": "ProjectV2ItemFieldSingleSelectValue", "name": status,
-                         "field": {"name": "Status"}}]}})
+                         "field": {"name": "Status"}}]}});
+                // a field comes back only when the query asks for it, as GitHub does
+                if asks_archived {
+                    node["isArchived"] = json!(archived(k));
+                }
+                node
             })
             .collect();
         return Some((

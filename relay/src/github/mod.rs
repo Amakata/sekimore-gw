@@ -2673,9 +2673,9 @@ impl GitHub {
     /// #652: and its state, assignees, milestone, labels and update time, and each iteration
     /// value, for the board filters. A draft's title comes as `draftTitle`: under `title` it
     /// would change the line 0.3.1 printed for a draft, which has none.
-    /// #890: `states` picks live items (GitHub's default), archived ones, or both. Each item says
-    /// which it is (`isArchived`). The live listing sends the query 0.3.2 sent, with no
-    /// `archivedStates` argument, so it asks nothing a GitHub without that argument would refuse.
+    /// #890: `states` picks live items (GitHub's default), archived ones, or both, and then each
+    /// item says which it is (`isArchived`). The live listing sends the query 0.3.2 sent, with
+    /// neither, so it asks nothing a GitHub without them (an older GHE) would refuse.
     pub async fn list_project_items(
         &self,
         auth: &Grant,
@@ -2694,7 +2694,7 @@ impl GitHub {
 query($project:ID!,$first:Int!,$after:String,$fields:Int!){
   node(id:$project){ ... on ProjectV2 { title
     items(first:$first,after:$after){ totalCount pageInfo{ hasNextPage endCursor } nodes{
-      id type updatedAt isArchived
+      id type updatedAt
       content{
         ... on Issue       { number title repository{ nameWithOwner } issueState: state updatedAt
                              assignees(first:100){ nodes{ login } } milestone{ title } labels(first:100){ nodes{ name } } }
@@ -2727,7 +2727,8 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
                 "items(first:$first,after:$after)",
                 "items(first:$first,after:$after,archivedStates:$archived)",
                 1,
-            );
+            )
+            .replacen("id type updatedAt\n", "id type updatedAt isArchived\n", 1);
         vars["archived"] = json!(wanted);
         self.graphql(&q, vars).await
     }
