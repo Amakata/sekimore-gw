@@ -161,6 +161,7 @@ sgw var set redmine/basic_password --secret
 | `issue create --subject <text> [--description …] [--tracker <id>] [--priority <id>] [--project <id>]` | `create` |
 | `time list [<時間の絞り込み>] [--limit n] [--offset n]`（#903） | `time_read` |
 | `time show --id <n>` | `time_read` |
+| `time activities [--project <id>]`: `--activity` に使える作業分類（`meta --kind activity` は `read` のもの） | `time_read` |
 | `time summary [<時間の絞り込み>] [--by <条件>] [--columns day\|week\|month\|year] [--csv]` | `time_read` |
 | `time log [--issue <n>] [--project <id>] --hours <h> [--date <d>] [--activity <name>] [--comment <text>]` | `time_log` |
 | `time update --id <n> [--hours <h>] [--date <d>] [--activity <name>] [--comment <text>]` | `time_log` |
@@ -292,6 +293,14 @@ more: --offset 2
   1 つ以上。外側から順に（`--by user,activity`）。レポートの「追加」で重ねる条件と同じ。
   `version`、`tracker`、`category`、`status` はチケットのもの（対象バージョンと今のステータス）。
   チケットの無い作業時間は `[none]` で、最後に並ぶ。行は名前順。
+- `issue`、`version`、`tracker`、`category`、`status` はチケットが何かを見せるもので、`read` のもの。
+  ターゲットが実際に `read` を与えている（`allow` にあり、`deny` に無く、プロジェクト全体の
+  `deny: [redmine:read]` も無い）ときだけ使え、そうでなければ Redmine に問う前に拒む（403）。
+  `user`、`activity`、`project` は `time_read` だけで使える。ターゲットが与えている権限はゲートウェイが
+  呼び出しごとに伝える（`grants`、[サイドカーのプロトコル](sidecar-protocol.md#what-crosses)）。
+  伝えない呼び出し（古いゲートウェイ）は `read` が無いものとする。
+- プロジェクト独自の作業分類のうち、サイトの作業分類の代わりのもの（`parent_id`）は、レポートと同じく
+  サイトの作業分類の行に数える。
 - `--columns day|week|month|year`（既定は `month`。レポートと同じ）: `--from`（無ければ最初の
   作業日）から `--to`（無ければ最後）までの期間ごとに列を作る。空の期間も列にする。見出しは
   レポートと同じ（`2026-12-01`、ISO 週の `2026-49`、月の `2026-1`、`2026`）。レポートが止まる
@@ -315,7 +324,9 @@ Total time                  1.50     6.50        8.00
 
 レポートには JSON の API が無い（HTML のページと `report.csv` だけ）。そのため `/time_entries.json` を
 最後まで読んで作る。全ページと、そこにある作業時間のチケットを、1 回の呼び出しで 100 リクエスト・
-20 秒まで読む。超えたらそう言って失敗し、途中までの表は出さない。絞り込みで狭める。
+20 秒まで読む（プロジェクト、アカウント、作業分類、チケット、ページの、呼び出しのすべてのリクエストを数える）。
+超えたらそう言って失敗し、途中までの表は出さない。絞り込みで狭める。`total_count` の無い答えも失敗にする（502）。
+最後のページか短いページかが分からないため。ページは `sort=spent_on:desc,id:desc` の一つの順で問う。
 読んでいる間に作業時間が変わった（Redmine の件数と読んだ件数が違う、同じ作業時間が 2 つのページに出た）ときも
 失敗する（409）。もう一度実行する。
 
@@ -324,7 +335,8 @@ API キーでサインインする Redmine アカウントとして記録する�
 送らず、`--user` は `me`（かそのアカウント自身の id）しか受け付けない。`time update` はそのアカウントの
 作業時間しか変えない。他の人のものは、Redmine が許しても、何も書かずに拒む（403）。変えられるのは
 時間、日付、作業分類、コメント。チケット、プロジェクト、ユーザーは変えない。書いたものは読み直し、
-Redmine が受け付けなかったものはそう伝える。
+Redmine が受け付けなかったものはそう伝える。書いた後に別のユーザー、プロジェクト、チケットを指していたら、
+そう伝え（409、人に知らせる）、監査に残す。
 
 ## ターゲットに留めるもの
 
@@ -349,9 +361,8 @@ Redmine が受け付けなかったものはそう伝える。
 - 作業時間は、自分のプロジェクトと、チケットに付いたものはそのチケットのプロジェクトでも場所を確かめる。
   ターゲットの外のものは一覧からも、どの合計（summary も）からも除き、id で頼まれても拒み、書かない。
   `time update` は書く直前に作業時間を読み直す。
-- `time_read` では作業時間のチケットのことも見える。`--by issue` はトラッカー、番号、題名を、
-  `--by version|tracker|category|status` はその値を出す。`read` の無いターゲットでも出る。
-  チケットを見せたくないターゲットには `time_read` も与えない。
+- `time summary --by issue|version|tracker|category|status` はチケットが何かを見せる。ゲートウェイが
+  呼び出しで伝える、実際に `read` を与えているターゲットでだけ使える。
 - `transitions` と `fields` はサイドカーが確かめる（ターゲットの設定はゲートウェイが送る）。
 - Redmine が黙って捨てたステータスや項目は読み直して伝え、済んだとは言わない。どれも受け付けられなかった
   update はエラーにする。読み直しは Redmine の形で比べる（時間の `1:30` と `1.5`、`1` と `true`、
@@ -396,15 +407,17 @@ Redmine 5.x 以降を想定（版は未確認）。実機で確かめること�
 | `PUT /issues/<id>.json` `{"issue": {<項目>, "custom_fields": [{"id", "value"}]}}`、読み直し | `issue update` |
 | `POST /issues.json` `{"issue": {"project_id", "subject", "description", "tracker_id", "priority_id"}}` | `issue create` |
 | `GET /projects/<id>/wiki/index.json`、`GET /projects/<id>/wiki/<title>[/<version>].json` | `wiki list`、`wiki show` |
-| `GET /time_entries.json?project_id=&subproject_id=!*\|*&user_id=&activity_id=&issue_id=&from=&to=&limit=&offset=` → `time_entries`、`total_count` | `time list`、`time summary`（#903） |
+| `GET /time_entries.json?project_id=&subproject_id=!*\|*&user_id=&activity_id=&issue_id=&from=&to=&sort=spent_on:desc,id:desc&limit=&offset=` → `time_entries`、`total_count` | `time list`、`time summary`（#903） |
+| `GET /projects/<id>.json?include=time_entry_activities` → `project.time_entry_activities[].parent_id` | `time summary --by activity`: プロジェクトの作業分類を、その代わり元のサイトの作業分類と一緒に |
 | `GET /issues.json?issue_id=<id>,<id>…&status_id=*&limit=100`、答えに無いものは `GET /issues/<id>.json` を 1 件ずつ | 作業時間のチケット: その場所と、summary の条件 |
 | `GET /time_entries/<id>.json` → `time_entry` | `time show`、`time update`、場所の確認 |
-| `GET /enumerations/time_entry_activities.json` → `time_entry_activities` | `--activity`、`meta --kind activity` |
+| `GET /enumerations/time_entry_activities.json` → `time_entry_activities` | `--activity`、`meta --kind activity`、`time activities` |
 | `GET /users/current.json` → `user.id` | `time log`、`time update`、`--user me` |
 | `POST /time_entries.json` `{"time_entry": {"issue_id" または "project_id", "spent_on", "hours", "activity_id", "comments"}}` | `time log` |
 | `PUT /time_entries/<id>.json` `{"time_entry": {"hours", "spent_on", "activity_id", "comments"}}`、読み直し | `time update` |
 
 作業時間の呼び出しは記憶にある Redmine の REST API の文書に基づき、実機ではまだ確かめていない。
-`/time_entries.json` の絞り込み（`subproject_id`、`activity_id`、`issue_id`）、`/issues.json` の
-複数 id の `issue_id`、レポートの期間の見出しが対象。Redmine の `report.csv`
+`/time_entries.json` の絞り込み（`subproject_id`、`activity_id`、`issue_id`）と
+`sort=spent_on:desc,id:desc`、`/issues.json` の複数 id の `issue_id`、プロジェクトの作業分類の
+`parent_id`、レポートの期間の見出しが対象。Redmine の `report.csv`
 （`/projects/<id>/time_entries/report.csv`）は使わない。

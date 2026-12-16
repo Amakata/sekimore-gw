@@ -156,6 +156,8 @@ struct Mock {
     /// #903: a Redmine whose order moves while it is paged: a later page starts one early, as
     /// when an entry is added on top
     time_unstable: bool,
+    /// #903 (L4): a PUT of a time entry that also moves it to another issue
+    time_moves_on_put: bool,
 }
 
 /// #903: the time entry activities, as `/enumerations/time_entry_activities.json` lists them
@@ -166,6 +168,10 @@ const ACTIVITIES: &[(u64, &str, bool)] = &[
     (9, "Development", true),
     (10, "Retired", false),
 ];
+
+/// #903 (M2): ops's (5) own activity standing in for the site's Design (8): (id, name, parent,
+/// project). Shape as remembered: `project.time_entry_activities: [{id, name, parent_id?}]`
+const PROJECT_ACTIVITIES: &[(u64, &str, u64, u64)] = &[(11, "Design", 8, 5)];
 
 /// #903: the users time is spent by: 1 is the API key's account
 fn user_name(id: u64) -> String {
@@ -289,7 +295,7 @@ impl Mock {
                 "2026-12-01",
                 "review, with \"quotes\"",
             ),
-            (103, 5, None, 7, 8, 3.0, "2026-12-02", ""),
+            (103, 5, None, 7, 11, 3.0, "2026-12-02", ""),
             (104, 5, Some(14), 1, 9, 1.0, "2026-12-02", ""),
             (110, 1, Some(10), 1, 9, 1.0, "2026-12-01", ""),
             (111, 2, Some(11), 7, 9, 2.0, "2026-12-01", ""),
@@ -317,7 +323,7 @@ impl Mock {
             "id": id,
             "project": {"id": pid, "name": self.projects[&pid].0.to_uppercase()},
             "user": {"id": uid, "name": user_name(uid)},
-            "activity": {"id": aid, "name": ACTIVITIES.iter().find(|(a, _, _)| *a == aid).map_or("?", |(_, n, _)| n)},
+            "activity": {"id": aid, "name": ACTIVITIES.iter().find(|(a, _, _)| *a == aid).map(|(_, n, _)| *n).or_else(|| PROJECT_ACTIVITIES.iter().find(|(a, ..)| *a == aid).map(|(_, n, ..)| *n)).unwrap_or("?")},
             "hours": e["hours"],
             "comments": e["comments"],
             "spent_on": e["spent_on"],
@@ -466,6 +472,11 @@ impl Mock {
                     .and_then(|p| self.project_ref(p))
                     .expect("time entries are listed by project");
                 let all = q.get("subproject_id").map(String::as_str) == Some("*");
+                assert_eq!(
+                    q.get("sort").map(String::as_str),
+                    Some("spent_on:desc,id:desc"),
+                    "the order time entries are paged in"
+                );
                 let eq = |k: &str, v: &Value| {
                     q.get(k)
                         .is_none_or(|w| w.parse::<u64>().ok() == v.as_u64() && v.as_u64().is_some())
@@ -510,10 +521,11 @@ impl Mock {
                     .take(limit)
                     .map(|id| self.time_entry_json(id))
                     .collect();
-                (
-                    200,
-                    json!({"time_entries": page, "total_count": n, "offset": offset, "limit": limit}),
-                )
+                let mut v = json!({"time_entries": page, "total_count": n, "offset": offset, "limit": limit});
+                if self.no_total {
+                    v.as_object_mut().unwrap().remove("total_count");
+                }
+                (200, v)
             }
             ("POST", ["time_entries.json"]) => {
                 self.time_bodies.push(body.clone());
@@ -551,6 +563,9 @@ impl Mock {
                 let e = self.time_entries.get_mut(&id).unwrap();
                 for (k, v) in body["time_entry"].as_object().unwrap() {
                     e[k.as_str()] = v.clone();
+                }
+                if self.time_moves_on_put {
+                    e["issue_id"] = json!(10);
                 }
                 (204, Value::Null)
             }
@@ -618,6 +633,15 @@ impl Mock {
                                 .chain(MORE_TRACKERS)
                                 .filter(|(i, _)| ids.contains(i))
                                 .map(|(i, n)| json!({"id": i, "name": n}))
+                                .collect::<Vec<_>>());
+                        }
+                        if q.get("include")
+                            .is_some_and(|i| i.split(',').any(|x| x == "time_entry_activities"))
+                        {
+                            p["time_entry_activities"] = json!(PROJECT_ACTIVITIES
+                                .iter()
+                                .filter(|(.., pr)| *pr == id)
+                                .map(|(i, n, parent, _)| json!({"id": i, "name": n, "parent_id": parent}))
                                 .collect::<Vec<_>>());
                         }
                         (200, json!({"project": p}))
@@ -3517,7 +3541,7 @@ async fn a_due_date_the_day_after_is_taken() {
 
 const TIME_TARGETS: &str = r#"
       redmine:
-        time-ops: { project: ops, allow: [time_read, time_log] }
+        time-ops: { project: ops, allow: [read, time_read, time_log] }
         time-plat: { project: platform, subprojects: true, exclude: [platform-secret], allow: [time_read, time_log] }
         time-reader: { project: ops, allow: [time_read] }
         reader: { project: ops, allow: [read] }
@@ -4141,22 +4165,30 @@ async fn a_summary_past_the_budget_fails_loudly() {
     assert_ne!(code, 0, "{out}");
     assert!(out.is_empty(), "{out}");
     assert!(
-        err.contains("more time entries than the sidecar reads for one call (100 requests")
-            && err.contains("so there is no answer"),
+        err.contains(
+            "it would take more requests to Redmine than the sidecar makes for one call (100 requests"
+        ) && err.contains("so there is no answer"),
         "{err}"
     );
-    // the pages and the issues read with them: the budget, and not one more
-    let walked = r
+    // no count reaches the agent; the audit has how far it got
+    assert!(!err.contains("read so far"), "{err}");
+    assert!(
+        audit(&r).contains("the call's budget is spent after 100 requests"),
+        "{}",
+        audit(&r)
+    );
+    // every request of the call counts, the lookups before the pages too: after the gateway's
+    // locate (the project, by its identifier), the command made exactly the budget
+    let seen: Vec<String> = r
         .mock
         .lock()
         .unwrap()
         .seen
         .iter()
-        .filter(|(_, p, _)| {
-            p.starts_with("/time_entries.json?") || p.starts_with("/issues.json?issue_id=")
-        })
-        .count();
-    assert_eq!(walked, 100);
+        .map(|(_, p, _)| p.clone())
+        .collect();
+    assert_eq!(seen[0], "/projects/ops.json", "{seen:?}");
+    assert_eq!(seen.len(), 1 + 100, "{seen:?}");
     // a listing is one page, and still answers
     let (code, out, err) =
         sgw_agent(&cli, &["redmine", "time", "list", "--target", "time-ops"]).await;
@@ -4207,4 +4239,172 @@ async fn a_project_wide_deny_reaches_the_time_permissions() {
         "{e}"
     );
     assert!(e.contains("time_log") && e.contains("time_read"), "{e}");
+}
+
+/// #903 (H1): the criteria read from an entry's issue are read's to show: on a target whose
+/// grants in effect lack read (not allowed, or denied project-wide), `--by` them is refused
+/// before Redmine is asked; user, activity and project work on `time_read` alone.
+#[tokio::test]
+async fn issue_criteria_need_the_target_s_read() {
+    let r = start_time().await;
+    let cli = cli_for(&r).await;
+    let base = ["redmine", "time", "summary", "--target", "time-reader"];
+    let before = seen_count(&r);
+    for by in ["issue", "user,status", "version", "tracker", "category"] {
+        let (code, out, err) = sgw_agent(&cli, &[&base[..], &["--by", by]].concat()).await;
+        assert_ne!(code, 0, "{by}: {out}");
+        assert!(
+            err.contains("the target time-reader does not grant read"),
+            "{by}: {err}"
+        );
+    }
+    assert_eq!(seen_count(&r), before, "nothing is asked of Redmine");
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[&base[..], &["--by", "user,activity,project", "--csv"]].concat(),
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("User,Activity,Project,"), "{out}");
+    assert!(out.ends_with("Total time,,,1.50,6.50,8.00\n"), "{out}");
+    // a target that grants read takes them
+    let (code, _, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "summary", "--target", "time-ops", "--by", "status",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+
+    // read denied project-wide: the target's own allow is not what it grants in effect
+    let denied = format!("      deny: [redmine:read]\n{TIME_TARGETS}");
+    let r = start_with(SECRET, None, &denied, FAST).await;
+    let cli = cli_for(&r).await;
+    let (code, _, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "summary", "--target", "time-ops", "--by", "issue",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("the target time-ops does not grant read"),
+        "{err}"
+    );
+    let (code, _, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "summary", "--target", "time-ops", "--by", "user",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+}
+
+/// #903 (H1): a call that does not say what the target grants (a gateway before `grants`, or a
+/// plugin's) is taken as not granting read.
+#[tokio::test]
+async fn a_call_without_grants_takes_no_read() {
+    let r = start_time().await;
+    let settings = json!({"project": "ops"});
+    let mut body = json!({
+        "command": "time summary", "permission": "time_read", "project": "case-redmine",
+        "args": {"by": "issue"}, "credentials": {"api_key": SECRET},
+        "target": {"name": "t", "settings": settings}, "service": {"host": HOST},
+    });
+    let v = post_sidecar(&r, &body).await;
+    assert_eq!(v["error"]["status"], 403, "{v}");
+    body["target"]["grants"] = json!(["read", "time_read"]);
+    let v = post_sidecar(&r, &body).await;
+    assert!(v["error"].is_null(), "{v}");
+}
+
+async fn post_sidecar(r: &Run, body: &Value) -> Value {
+    let stream = tokio::net::UnixStream::connect(&r.sock).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/command")
+        .header("host", "sidecar")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap();
+    let resp = send.send_request(req).await.unwrap();
+    let raw = resp.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&raw).unwrap()
+}
+
+/// #903 (M1): a summary of a Redmine that answers without `total_count` cannot tell its last
+/// page from a short one: it fails, with no table.
+#[tokio::test]
+async fn a_summary_without_redmine_s_count_fails() {
+    let r = start_time().await;
+    r.mock.lock().unwrap().no_total = true;
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "summary", "--target", "time-ops", "--by", "user",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0, "{out}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("without total_count"), "{err}");
+    // a listing still pages without it
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "list", "--target", "time-ops", "--limit", "2",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.trim_end().ends_with("more: --offset 2"), "{out}");
+}
+
+/// #903 (L3): `time activities` lists what `--activity` takes on a target without read.
+#[tokio::test]
+async fn time_activities_on_a_target_without_read() {
+    let r = start_time().await;
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &["redmine", "time", "activities", "--target", "time-reader"],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "activity 8 Design\nactivity 9 Development\n");
+}
+
+/// #903 (L4): an entry that names another issue after `time update` wrote it is said, to be told
+/// to a human, and audited.
+#[tokio::test]
+async fn an_entry_moved_by_the_update_is_said() {
+    let r = start_time().await;
+    r.mock.lock().unwrap().time_moves_on_put = true;
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "update", "--target", "time-ops", "--id", "100", "--hours", "2",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0, "{out}");
+    assert!(
+        err.contains("time entry #100: the change was written")
+            && err.contains("another issue")
+            && err.contains("tell a human"),
+        "{err}"
+    );
+    assert!(
+        audit(&r).contains("time entry #100: its issue changed while time update wrote it"),
+        "{}",
+        audit(&r)
+    );
 }

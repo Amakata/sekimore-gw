@@ -59,34 +59,42 @@ const CRITERIA: &[(&str, &str)] = &[
 const NONE: &str = "[none]";
 /// The label of the total row and column, as Redmine's
 const TOTAL: &str = "Total time";
+/// The order the entries are paged in
+const SORT: &str = "spent_on:desc,id:desc";
+/// #903 (H1): the criteria read from the entry's issue, shown only on a target that grants
+/// `read` (the issues' own permission)
+const ISSUE_CRITERIA: &[&str] = &["issue", "version", "tracker", "category", "status"];
 
-/// What one call may still spend: requests and a deadline.
+/// What one call may still spend: every request the call makes counts (the entries' pages, the
+/// issues and projects they are placed by, the account and the activities), and a deadline.
 struct Walk {
-    left: u32,
     deadline: Instant,
 }
 
 impl Walk {
     fn new() -> Self {
         Walk {
-            left: WALK_REQUESTS,
             deadline: Instant::now() + WALK_TIME,
         }
     }
 
     /// One more request, or the refusal that says the budget is spent and nothing is answered.
-    fn take(&mut self, read: usize) -> Result<(), WireError> {
-        if self.left == 0 || Instant::now() >= self.deadline {
-            return Err(fail(
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "Redmine holds more time entries than the sidecar reads for one call ({WALK_REQUESTS} requests or {} s); the {read} read so far are not all of them, so there is no answer. Narrow it: --from/--to, --user, --issue, --activity or --project",
-                    WALK_TIME.as_secs()
-                ),
-            ));
+    /// How far it got goes to the audit only: a count is no answer to act on.
+    fn take(&self, r: &Redmine_<'_>, read: usize) -> Result<(), WireError> {
+        let made = r.call.upstream.calls().len();
+        if made < WALK_REQUESTS as usize && Instant::now() < self.deadline {
+            return Ok(());
         }
-        self.left -= 1;
-        Ok(())
+        r.call.upstream.note(&format!(
+            "the call's budget is spent after {made} requests; {read} time entries were read"
+        ));
+        Err(fail(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "it would take more requests to Redmine than the sidecar makes for one call ({WALK_REQUESTS} requests or {} s), so there is no answer. Narrow it: --from/--to, --user, --issue, --activity or --project",
+                WALK_TIME.as_secs()
+            ),
+        ))
     }
 }
 
@@ -286,6 +294,20 @@ fn criteria(call: &Call<'_>) -> Result<Vec<&'static str>, WireError> {
         }
         out.push(name);
     }
+    // what an issue is, is read's to show: the target says what it grants in effect
+    if let Some(c) = out.iter().find(|c| ISSUE_CRITERIA.contains(c)) {
+        let t = call.target()?;
+        if !t.grants(super::READ) {
+            return Err(fail(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "--by {c}: the issue's {} is read from the issue, and the target {} does not grant read; group by user, activity or project, or ask a human for a target that grants read",
+                    if *c == "issue" { "subject" } else { c },
+                    t.name
+                ),
+            ));
+        }
+    }
     Ok(out)
 }
 
@@ -383,6 +405,34 @@ async fn activity(r: &mut Redmine_<'_>, wanted: &str) -> Result<(u64, String), W
     Ok((id, name))
 }
 
+/// #903 (L3): `time activities`: the activities `--activity` takes, one a line, for a target
+/// that has `time_read` or `time_log` without `read` (`meta --kind activity` is read's).
+pub(super) async fn activities_cmd(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
+    let project = r.named_project().await?;
+    let scope = r.scope_of_project(project.id).await?;
+    let items = activities(r)
+        .await?
+        .iter()
+        .filter_map(|x| {
+            let id = int(&x["id"])?;
+            let name: String = x["name"]
+                .as_str()?
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(255)
+                .collect();
+            Some(item(
+                scope.clone(),
+                json!({"kind": "activity", "id": id.to_string(), "name": name, "line": format!("activity {id} {name}")}),
+            ))
+        })
+        .collect();
+    Ok(Outcome {
+        items,
+        ..Outcome::default()
+    })
+}
+
 /// The id of the account the API key signs in as.
 async fn me(r: &Redmine_<'_>) -> Result<u64, WireError> {
     let v = r
@@ -422,12 +472,12 @@ async fn entry(r: &Redmine_<'_>, id: u64) -> Result<Value, WireError> {
 async fn issues_of(
     r: &mut Redmine_<'_>,
     ids: &[u64],
-    walk: &mut Walk,
+    walk: &Walk,
     read: usize,
 ) -> Result<HashMap<u64, Option<Value>>, WireError> {
     let mut out: HashMap<u64, Option<Value>> = HashMap::new();
     for chunk in ids.chunks(PAGE_MAX as usize) {
-        walk.take(read)?;
+        walk.take(r, read)?;
         let list = chunk
             .iter()
             .map(u64::to_string)
@@ -449,7 +499,7 @@ async fn issues_of(
         if out.contains_key(id) {
             continue;
         }
-        walk.take(read)?;
+        walk.take(r, read)?;
         let got = match r.issue(*id, "").await {
             Ok(i) => Some(i),
             Err(e) if e.status == StatusCode::NOT_FOUND.as_u16() => None,
@@ -600,6 +650,8 @@ fn page_path(q: &Query, limit: i64, offset: i64) -> String {
     for (k, v) in &q.pairs {
         s.append_pair(k, v);
     }
+    // the latest day first, as Redmine lists them, then the newest id: one order from page to page
+    s.append_pair("sort", SORT);
     s.append_pair("limit", &limit.to_string());
     s.append_pair("offset", &offset.to_string());
     format!("/time_entries.json?{}", s.finish())
@@ -670,10 +722,10 @@ async fn read_page(
     f: &TimeFilters,
     limit: i64,
     offset: i64,
-    walk: &mut Walk,
+    walk: &Walk,
     read: usize,
 ) -> Result<Page, WireError> {
-    walk.take(read)?;
+    walk.take(r, read)?;
     let v = r
         .get(&page_path(q, limit, offset), "the time entries")
         .await?;
@@ -712,6 +764,7 @@ async fn read_page(
 }
 
 pub(super) async fn list(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
+    let walk = Walk::new();
     let (limit, offset) = super::page(r.call)?;
     let f = time_filters(r.call)?;
     let project = r.named_project().await?;
@@ -719,8 +772,7 @@ pub(super) async fn list(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
         admitted_filter_issue(r, i).await?;
     }
     let q = query(r, &f, project.id).await?;
-    let mut walk = Walk::new();
-    let page = read_page(r, &q, &f, limit, offset, &mut walk, 0).await?;
+    let page = read_page(r, &q, &f, limit, offset, &walk, 0).await?;
     let next = next_offset(offset, limit, page.got, page.total);
     let hours: f64 = page
         .taken
@@ -973,6 +1025,30 @@ pub(super) async fn update(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
             })
         }
     };
+    // what time update never sets: an entry that now names another user, project or issue was
+    // moved by someone, or by Redmine, while it was written
+    let moved: Vec<&str> = [
+        ("user", &e["user"]["id"], &after["user"]["id"]),
+        ("project", &e["project"]["id"], &after["project"]["id"]),
+        ("issue", &e["issue"]["id"], &after["issue"]["id"]),
+    ]
+    .into_iter()
+    .filter(|(_, was, now)| was != now)
+    .map(|(what, _, _)| what)
+    .collect();
+    if !moved.is_empty() {
+        r.call.upstream.note(&format!(
+            "time entry #{id}: its {} changed while time update wrote it",
+            moved.join(", ")
+        ));
+        return Err(fail(
+            StatusCode::CONFLICT,
+            format!(
+                "time entry #{id}: the change was written, and Redmine now has another {} for it than it had just before; tell a human",
+                moved.join(", ")
+            ),
+        ));
+    }
     let mut taken: Vec<&str> = Vec::new();
     let mut not_taken: Vec<&str> = Vec::new();
     let mut check = |name: &'static str, ok: bool| {
@@ -1027,7 +1103,7 @@ pub(super) async fn update(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
 // ---- the summary --------------------------------------------------------------------------
 
 /// A criterion's value of one entry: a key that tells values apart, and its label.
-fn value_of(e: &Value, criterion: &str) -> (String, String) {
+fn value_of(e: &Value, criterion: &str, groups: &ActivityGroups) -> (String, String) {
     let named = |v: &Value| -> (String, String) {
         match (int(&v["id"]), v["name"].as_str()) {
             (Some(id), Some(n)) => (id.to_string(), n.to_string()),
@@ -1039,7 +1115,11 @@ fn value_of(e: &Value, criterion: &str) -> (String, String) {
     match criterion {
         "project" => named(&e["project"]),
         "user" => named(&e["user"]),
-        "activity" => named(&e["activity"]),
+        "activity" => match int(&e["activity"]["id"]).and_then(|a| groups.get(&a)) {
+            // a project's own activity counts with the site's it stands in for
+            Some((parent, name)) => (parent.to_string(), name.clone()),
+            None => named(&e["activity"]),
+        },
         "status" => named(&issue["status"]),
         "version" => named(&issue["fixed_version"]),
         "category" => named(&issue["category"]),
@@ -1057,6 +1137,68 @@ fn value_of(e: &Value, criterion: &str) -> (String, String) {
         },
         _ => (String::new(), NONE.to_string()),
     }
+}
+
+/// #903 (M2): an activity of a project's own (`parent_id`: the site's it overrides) → the site's
+/// id and name, so the two make one row as in Redmine's report.
+type ActivityGroups = HashMap<u64, (u64, String)>;
+
+/// The parent an activity names, as a number or as `{id}`.
+fn parent_of(x: &Value) -> Option<u64> {
+    int(&x["parent_id"]).or_else(|| int(&x["parent"]["id"]))
+}
+
+/// The activity groups of the projects `projects`: the site's activities, and each project's
+/// own (`/projects/<id>.json?include=time_entry_activities`, where Redmine has them), counted
+/// against the walk.
+async fn activity_groups(
+    r: &mut Redmine_<'_>,
+    projects: &[u64],
+    walk: &Walk,
+    read: usize,
+) -> Result<ActivityGroups, WireError> {
+    walk.take(r, read)?;
+    let site = r
+        .list_of(
+            "/enumerations/time_entry_activities.json",
+            "/time_entry_activities",
+            "the time entry activities",
+            None,
+        )
+        .await?;
+    let names: HashMap<u64, String> = site
+        .iter()
+        .filter_map(|x| Some((int(&x["id"])?, x["name"].as_str()?.to_string())))
+        .collect();
+    let mut all = site.clone();
+    for p in projects {
+        walk.take(r, read)?;
+        let v = r
+            .get(
+                &format!("/projects/{p}.json?include=time_entry_activities"),
+                "a project's time entry activities",
+            )
+            .await?;
+        all.extend(
+            v["project"]["time_entry_activities"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+        );
+    }
+    let mut out = ActivityGroups::new();
+    for x in &all {
+        let (Some(id), Some(parent)) = (int(&x["id"]), parent_of(x)) else {
+            continue;
+        };
+        let name = names
+            .get(&parent)
+            .cloned()
+            .or_else(|| x["name"].as_str().map(String::from))
+            .unwrap_or_default();
+        out.insert(id, (parent, name));
+    }
+    Ok(out)
 }
 
 /// One row of the summary: its depth, its label at that depth, and its hours by column.
@@ -1077,14 +1219,20 @@ struct Counted<'a> {
 }
 
 /// The rows under one level, outermost first: each value with its hours, then the rows under it.
-fn rows(entries: &[&Counted<'_>], by: &[&str], above: &[String], out: &mut Vec<Row>) {
+fn rows(
+    entries: &[&Counted<'_>],
+    by: &[&str],
+    activity: &ActivityGroups,
+    above: &[String],
+    out: &mut Vec<Row>,
+) {
     let level = above.len();
     if level >= by.len() {
         return;
     }
     let mut groups: BTreeMap<String, (String, Vec<&Counted<'_>>)> = BTreeMap::new();
     for c in entries {
-        let (key, label) = value_of(c.entry, by[level]);
+        let (key, label) = value_of(c.entry, by[level], activity);
         groups
             .entry(key)
             .or_insert_with(|| (label, Vec::new()))
@@ -1112,7 +1260,7 @@ fn rows(entries: &[&Counted<'_>], by: &[&str], above: &[String], out: &mut Vec<R
             hours,
             total,
         });
-        rows(&members, by, &path, out);
+        rows(&members, by, activity, &path, out);
     }
 }
 
@@ -1128,6 +1276,8 @@ fn csv_field(s: &str) -> String {
 }
 
 pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
+    // from the first request: the lookups before the pages count too
+    let walk = Walk::new();
     let f = time_filters(r.call)?;
     let by = criteria(r.call)?;
     let columns = Columns::of(r.call)?;
@@ -1138,7 +1288,6 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
         admitted_filter_issue(r, i).await?;
     }
     let q = query(r, &f, project.id).await?;
-    let mut walk = Walk::new();
     let mut taken: Vec<Value> = Vec::new();
     let mut left_out = 0usize;
     let mut read = 0usize;
@@ -1152,7 +1301,17 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
         )
     };
     loop {
-        let page = read_page(r, &q, &f, PAGE_MAX, offset, &mut walk, read).await?;
+        let page = read_page(r, &q, &f, PAGE_MAX, offset, &walk, read).await?;
+        // M1: without Redmine's count, the end of the walk cannot be told from a short page
+        if page.total.is_none() {
+            return Err(fail(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "{} answered the time entries without total_count, so whether every page was read cannot be told, and there is no answer",
+                    r.host()
+                ),
+            ));
+        }
         // an entry on two pages: Redmine's order moved under the walk, and one may be missed
         if let Some(twice) = page.ids.iter().find(|id| !seen.insert(**id)) {
             return Err(changed(format!("time entry #{twice} came on two pages")));
@@ -1168,13 +1327,28 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
                 // changed while they were read and no total is given
                 if let Some(t) = page.total.or(first_total) {
                     if t != read as i64 || first_total != page.total {
-                        return Err(changed(format!("Redmine counted {t}, {read} were read")));
+                        r.call.upstream.note(&format!(
+                            "Redmine counted {t} time entries, {read} were read"
+                        ));
+                        return Err(changed("Redmine's count and what was read differ".into()));
                     }
                 }
                 break;
             }
         }
     }
+    let groups = if by.contains(&"activity") {
+        let mut projects: Vec<u64> = taken
+            .iter()
+            .filter_map(|e| int(&e["project"]["id"]))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        projects.sort_unstable();
+        activity_groups(r, &projects, &walk, read).await?
+    } else {
+        ActivityGroups::new()
+    };
     if left_out > 0 {
         // for the audit: what the target left out of the sums
         r.call.upstream.note(&format!(
@@ -1236,7 +1410,7 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
         .collect();
     let refs: Vec<&Counted<'_>> = counted.iter().collect();
     let mut body: Vec<Row> = Vec::new();
-    rows(&refs, &by, &[], &mut body);
+    rows(&refs, &by, &groups, &[], &mut body);
     let mut total_hours: BTreeMap<String, f64> = BTreeMap::new();
     for c in &counted {
         *total_hours.entry(c.period.clone()).or_default() += c.hours;
@@ -1440,6 +1614,12 @@ pub(super) fn commands(project: impl Fn() -> ArgSpec) -> Vec<CommandSpec> {
     vec![
         command("time list", "List time entries", TIME_READ, list),
         command("time show", "Show a time entry", TIME_READ, vec![id()]),
+        command(
+            "time activities",
+            "List the time entry activities --activity takes, with their ids",
+            TIME_READ,
+            vec![project()],
+        ),
         command(
             "time summary",
             "Hours by criteria and period, as Redmine's spent-time report",

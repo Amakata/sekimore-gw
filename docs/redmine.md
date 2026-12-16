@@ -166,6 +166,7 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 | `issue create --subject <text> [--description …] [--tracker <id>] [--priority <id>] [--project <id>]` | `create` |
 | `time list [<time filters>] [--limit n] [--offset n]` (#903) | `time_read` |
 | `time show --id <n>` | `time_read` |
+| `time activities [--project <id>]`: the activities `--activity` takes (`meta --kind activity` is `read`'s) | `time_read` |
 | `time summary [<time filters>] [--by <criteria>] [--columns day\|week\|month\|year] [--csv]` | `time_read` |
 | `time log [--issue <n>] [--project <id>] --hours <h> [--date <d>] [--activity <name>] [--comment <text>]` | `time_log` |
 | `time update --id <n> [--hours <h>] [--date <d>] [--activity <name>] [--comment <text>]` | `time_log` |
@@ -304,6 +305,14 @@ more: --offset 2
   `status`, `project`, outermost first (`--by user,activity`), as the report's "Add" criteria.
   `version`, `tracker`, `category` and `status` are the issue's (its target version and current
   status); an entry without an issue is `[none]`, listed last. Rows are sorted by name.
+- `issue`, `version`, `tracker`, `category` and `status` show what an issue is, which is
+  `read`'s: they are taken only on a target that grants `read` in effect (its `allow`, not its
+  `deny`, and not `deny: [redmine:read]` project-wide), and refused (403) elsewhere, before
+  Redmine is asked. `user`, `activity` and `project` need `time_read` alone. The gateway says
+  what the target grants with each call (`grants`, [sidecar protocol](sidecar-protocol.md#what-crosses));
+  a call without it (an older gateway) is taken as without `read`.
+- A project's own activity that stands in for a site's (its `parent_id`) counts in the site
+  activity's row, as in the report.
 - `--columns day|week|month|year` (default `month`, as the report's): a column for every period
   from `--from` (else the first entry) to `--to` (else the last), the empty ones too, headed as
   the report heads them (`2026-12-01`, `2026-49` the ISO week, `2026-1` the month, `2026`). Past
@@ -328,16 +337,20 @@ Total time                  1.50     6.50        8.00
 
 The report has no JSON API (only its HTML page and `report.csv`), so the summary is built from
 `/time_entries.json`, read to its end: every page, and the issues of the entries on it, at most
-100 requests and 20 s per call. Past that it fails, saying so, with no partial table: narrow it
-with the filters. When the entries change while they are read (Redmine's count and what was
-read differ, or an entry comes on two pages), it fails (409): run it again.
+100 requests and 20 s per call, every request of the call counted (the project, the account,
+the activities, the issues, the pages). Past that it fails, saying so, with no partial table:
+narrow it with the filters. A Redmine that answers without `total_count` fails it too (502): its
+last page cannot be told from a short one. When the entries change while they are read
+(Redmine's count and what was read differ, or an entry comes on two pages), it fails (409): run
+it again. The pages are asked in one order, `sort=spent_on:desc,id:desc`.
 
 `time log` logs time on `--issue`, else on the project (`--project`, else the target's), as the
 Redmine account the API key signs in as, and no other: no `user_id` is ever sent, and `--user`
 takes only `me` (or that account's own id). `time update` changes only that account's entries:
 another user's is refused (403) before anything is written, whatever Redmine would allow. It
 changes hours, date, activity and comment; not the issue, the project or the user. What was set
-is read back, and what Redmine did not take is said.
+is read back, and what Redmine did not take is said. An entry that names another user, project
+or issue once written is said (409, "tell a human") and audited.
 
 ## What holds it to the target
 
@@ -366,9 +379,8 @@ is read back, and what Redmine did not take is said.
 - A time entry is placed by its own project and, on an issue, by the issue's project too. One
   outside the target is left out of a listing and of every total (the summary's included),
   refused by id, and not written. `time update` reads the entry again just before it writes.
-- `time_read` shows what an entry's issue is: `--by issue` prints its tracker, number and
-  subject, and `--by version|tracker|category|status` its values, on a target that may not have
-  `read`. A target that should not see issues should not have `time_read` either.
+- `time summary --by issue|version|tracker|category|status` shows what an issue is: only on a
+  target that grants `read` in effect, as the gateway says with the call.
 - `transitions` and `fields` are checked by the sidecar (the gateway sends the target's settings).
 - A status or field Redmine silently drops is read back and said, not reported as done. An update
   Redmine took none of is an error. The read-back compares in Redmine's forms (`1:30` and `1.5`
@@ -414,15 +426,17 @@ With `path` set (`path: /redmine`), every call below goes under it
 | `PUT /issues/<id>.json` `{"issue": {<fields>, "custom_fields": [{"id", "value"}]}}`, read back | `issue update` |
 | `POST /issues.json` `{"issue": {"project_id", "subject", "description", "tracker_id", "priority_id"}}` | `issue create` |
 | `GET /projects/<id>/wiki/index.json`, `GET /projects/<id>/wiki/<title>[/<version>].json` | `wiki list`, `wiki show` |
-| `GET /time_entries.json?project_id=&subproject_id=!*\|*&user_id=&activity_id=&issue_id=&from=&to=&limit=&offset=` → `time_entries`, `total_count` | `time list`, `time summary` (#903) |
+| `GET /time_entries.json?project_id=&subproject_id=!*\|*&user_id=&activity_id=&issue_id=&from=&to=&sort=spent_on:desc,id:desc&limit=&offset=` → `time_entries`, `total_count` | `time list`, `time summary` (#903) |
+| `GET /projects/<id>.json?include=time_entry_activities` → `project.time_entry_activities[].parent_id` | `time summary --by activity`: a project's activity with the site's it stands in for |
 | `GET /issues.json?issue_id=<id>,<id>…&status_id=*&limit=100`, else `GET /issues/<id>.json` one by one | the entries' issues: where they are, and the summary's criteria |
 | `GET /time_entries/<id>.json` → `time_entry` | `time show`, `time update`, locate |
-| `GET /enumerations/time_entry_activities.json` → `time_entry_activities` | `--activity`, `meta --kind activity` |
+| `GET /enumerations/time_entry_activities.json` → `time_entry_activities` | `--activity`, `meta --kind activity`, `time activities` |
 | `GET /users/current.json` → `user.id` | `time log`, `time update`, `--user me` |
 | `POST /time_entries.json` `{"time_entry": {"issue_id" or "project_id", "spent_on", "hours", "activity_id", "comments"}}` | `time log` |
 | `PUT /time_entries/<id>.json` `{"time_entry": {"hours", "spent_on", "activity_id", "comments"}}`, read back | `time update` |
 
 The time entry calls follow Redmine's REST API documentation as remembered, not yet confirmed on
 a real instance: the filters of `/time_entries.json` (`subproject_id`, `activity_id`,
-`issue_id`), `issue_id` with several ids on `/issues.json`, and the report's period headings.
+`issue_id`) and `sort=spent_on:desc,id:desc`, `issue_id` with several ids on `/issues.json`,
+a project's activities with their `parent_id`, and the report's period headings.
 Redmine's `report.csv` (`/projects/<id>/time_entries/report.csv`) is not used.

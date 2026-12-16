@@ -34,6 +34,9 @@ use crate::forge::target::{
 /// `relay.sidecars.<name>.builtin`
 pub const KIND: &str = "redmine";
 
+/// The permission issues and wiki pages are read by
+const READ: &str = "read";
+
 /// The credential's name under `relay.sidecars.<name>.credentials`
 const API_KEY: &str = "api_key";
 const KEY_HEADER: &str = "X-Redmine-API-Key";
@@ -2053,7 +2056,8 @@ impl Builtin for Redmine {
              - `sgw-agent {name} issue create --target <t> --subject <text> [--description <text>] [--tracker <id>] [--priority <id>] [--project <id>]` creates an issue (create)\n\
              - `sgw-agent {name} time list --target <t> [<time filters>] [--limit n] [--offset n]` lists time entries, one a line: id, date, hours, user (id), activity, issue, comment; the page's total hours and where to go on are in the message (time_read)\n\
              - `sgw-agent {name} time show --target <t> --id <n>` shows a time entry (time_read)\n\
-             - `sgw-agent {name} time summary --target <t> [<time filters>] [--by user,activity] [--columns day|week|month|year] [--csv]` hours by criteria (nested, outermost first: user, activity, issue, version, tracker, category, status, project) and by period (default month), with a total column and a total row, as Redmine's spent-time report; a text table, `--csv`, or `--json` (time_read)\n\
+             - `sgw-agent {name} time activities --target <t> [--project <id>]` lists the activities `--activity` takes, one a line: id, name (time_read)\n\
+             - `sgw-agent {name} time summary --target <t> [<time filters>] [--by user,activity] [--columns day|week|month|year] [--csv]` hours by criteria (nested, outermost first: user, activity, project; and issue, version, tracker, category, status on a target that also grants read) and by period (default month), with a total column and a total row, as Redmine's spent-time report; a text table, `--csv`, or `--json` (time_read)\n\
              - `sgw-agent {name} time log --target <t> [--issue <n>] [--project <id>] --hours <h> [--date <d>] [--activity <name>] [--comment <text>]` logs time on an issue (else on the project), as the Redmine account of the API key only (time_log)\n\
              - `sgw-agent {name} time update --target <t> --id <n> [--hours <h>] [--date <d>] [--activity <name>] [--comment <text>]` changes a time entry of that account only (time_log)\n\n\
              `<time filters>`: `--project <id>`, `--issue <n>` (in the target), `--user me|<id>`, `--from <d>`, `--to <d>` (spent on or after, on or before), `--activity <name or id>`, `--tz <zone>`. A date `<d>` is `2026-12-01`, `today` or `yesterday` (in `--tz`, else the sidecar's zone, else UTC); `time log` without `--date` logs today. Hours are `1.5` or `1:30`. An entry outside the target, its own project's or its issue's, is left out of a listing and of every total, and refused by id. `time summary` reads every page of Redmine's time entries, within a budget per call; past it the call fails with no partial table: narrow it with `--from`/`--to` and the other filters. `time log --user` takes `me` alone: time for another person is refused, and `time update` refuses another person's entry.\n\n\
@@ -2310,6 +2314,7 @@ impl Builtin for Redmine {
             "time list" => time::list(&mut r).await,
             "time show" => time::show(&mut r).await,
             "time summary" => time::summary(&mut r).await,
+            "time activities" => time::activities_cmd(&mut r).await,
             "time log" => time::log(&mut r).await,
             "time update" => time::update(&mut r).await,
             other => Err(fail(StatusCode::NOT_FOUND, format!("no command {other}"))),

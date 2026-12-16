@@ -253,10 +253,13 @@ pub struct Call {
 /// #709: the permission a target grants reading by, in every built-in kind
 const READ: &str = "read";
 
+/// #903: the built-in kinds' other permissions that only read (Redmine's spent time)
+const READS: &[&str] = &[READ, "time_read"];
+
 /// #709: whether a command with this permission reads, so that an empty reply prints as
-/// `(no results)`: `read`, or a reading of its own kind (`time_read`, #903).
+/// `(no results)`: one of [`READS`], named one by one (a plugin's `*_read` may write).
 pub fn reads(permission: &str) -> bool {
-    permission == READ || permission.ends_with("_read")
+    READS.contains(&permission)
 }
 
 /// #670: the CLI's flag for a reply as JSON

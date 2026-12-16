@@ -856,6 +856,9 @@ pub struct CommandAuthorized<'p> {
     /// #595: the target the command was decided on; `None` for a command without one, decided
     /// on the project-wide keys
     target: Option<&'p ServiceTarget>,
+    /// #903: what the target grants in effect ([`Project::target_grants`]: its allow, less its
+    /// own deny and the project-wide one), sorted; empty without a target
+    grants: Vec<String>,
 }
 
 impl<'p> CommandAuthorized<'p> {
@@ -867,6 +870,10 @@ impl<'p> CommandAuthorized<'p> {
     }
     pub fn target(&self) -> Option<&'p ServiceTarget> {
         self.target
+    }
+    /// #903: the target's permissions in effect, for the sidecar to narrow what a command shows
+    pub fn grants(&self) -> &[String] {
+        &self.grants
     }
 }
 
@@ -1577,6 +1584,7 @@ impl Project {
                 permission: p,
                 project: &self.name,
                 target: None,
+                grants: Vec::new(),
             }),
             _ => Err(Denied::CommandNotPermitted {
                 permission: permission.to_string(),
@@ -1654,6 +1662,12 @@ impl Project {
                         permission: p,
                         project: &self.name,
                         target: Some(t),
+                        grants: t
+                            .allow
+                            .iter()
+                            .filter(|g| self.target_grants(t, g))
+                            .cloned()
+                            .collect(),
                     });
                 }
             }
