@@ -730,6 +730,7 @@ impl CommandSidecar {
             .map(|t| WireTarget {
                 name: t.name.clone(),
                 settings: t.settings.clone(),
+                grants: None,
             })
             .collect();
         // #743
@@ -1422,6 +1423,7 @@ impl CommandSidecar {
             target: Some(WireTarget {
                 name: target.to_string(),
                 settings: settings.clone(),
+                grants: None,
             }),
             service: self.service.clone(),
             targets: Vec::new(),
@@ -1626,6 +1628,7 @@ impl CommandSidecar {
             target: auth.target().zip(settings).map(|(t, settings)| WireTarget {
                 name: t.name.clone(),
                 settings,
+                grants: Some(auth.grants().to_vec()),
             }),
             service: self.service.clone(),
             targets: Vec::new(),

@@ -8,7 +8,8 @@
 //!
 //! The permissions a target grants, none implying another: `read` (issues, wiki pages),
 //! `comment` (add a note), `status` (change an issue's status, within the transitions the target
-//! lists), `update` (the fields the target names), `create` (new issues).
+//! lists), `update` (the fields the target names), `create` (new issues), `time_read` and
+//! `time_log` (spent time, #903: [`time`]).
 //!
 //! Every command locates first: the project it lists or creates in, the issue it shows or
 //! writes. A write reads the issue's place again, and holds it to the target itself, just before
@@ -32,6 +33,9 @@ use crate::forge::target::{
 
 /// `relay.sidecars.<name>.builtin`
 pub const KIND: &str = "redmine";
+
+/// The permission issues and wiki pages are read by
+const READ: &str = "read";
 
 /// The credential's name under `relay.sidecars.<name>.credentials`
 const API_KEY: &str = "api_key";
@@ -64,6 +68,9 @@ const PAGE_MAX: i64 = 100;
 const DEPTH_MAX: usize = 32;
 
 pub struct Redmine;
+
+/// #903: time entries and the spent-time summary
+mod time;
 
 fn fail(status: StatusCode, message: impl Into<String>) -> WireError {
     WireError {
@@ -643,15 +650,18 @@ enum MetaKind {
     Priority,
     Version,
     Category,
+    /// #903: the time entry activities, the site's
+    Activity,
 }
 
 impl MetaKind {
-    const ALL: [MetaKind; 5] = [
+    const ALL: [MetaKind; 6] = [
         MetaKind::Tracker,
         MetaKind::Status,
         MetaKind::Priority,
         MetaKind::Version,
         MetaKind::Category,
+        MetaKind::Activity,
     ];
 
     fn word(self) -> &'static str {
@@ -661,6 +671,7 @@ impl MetaKind {
             MetaKind::Priority => "priority",
             MetaKind::Version => "version",
             MetaKind::Category => "category",
+            MetaKind::Activity => "activity",
         }
     }
 
@@ -691,6 +702,11 @@ impl MetaKind {
                 format!("/projects/{project}/issue_categories.json"),
                 "/issue_categories",
                 "the project's issue categories",
+            ),
+            MetaKind::Activity => (
+                "/enumerations/time_entry_activities.json".to_string(),
+                "/time_entry_activities",
+                "the time entry activities",
             ),
         };
         (path, key, what.to_string())
@@ -1542,6 +1558,10 @@ impl Redmine {
                 let (Some(id), Some(name)) = (int(&x["id"]), x["name"].as_str()) else {
                     continue;
                 };
+                // #903: an activity no longer in use is not one to log time with
+                if *kind == MetaKind::Activity && x["active"] == false {
+                    continue;
+                }
                 let name: String = name.chars().filter(|c| !c.is_control()).take(255).collect();
                 let word = kind.word();
                 let mut line = format!("{word} {id} {name}");
@@ -2023,8 +2043,8 @@ impl Builtin for Redmine {
     fn guide(&self, name: &str) -> String {
         format!(
             "## {name}\n\n\
-             Redmine issues and wiki pages. Each command acts on one target, a Redmine project the configuration names (with its subprojects only where the target says so). In brackets after each command: the name a target allows it by.\n\n\
-             - `sgw-agent {name} meta --target <t> [--kind tracker|status|priority|version|category] [--project <id>]` lists the values the filters take, one a line: kind, id, name; the trackers the project enables (`--type` takes any of the site's), the project's versions (with those shared with it that the target lets you see) and categories (read)\n\
+             Redmine issues, wiki pages and spent time. Each command acts on one target, a Redmine project the configuration names (with its subprojects only where the target says so). In brackets after each command: the name a target allows it by.\n\n\
+             - `sgw-agent {name} meta --target <t> [--kind tracker|status|priority|version|category|activity] [--project <id>]` lists the values the filters take, one a line: kind, id, name; the trackers the project enables (`--type` takes any of the site's), the project's versions (with those shared with it that the target lets you see) and categories, the time entry activities (read)\n\
              - `sgw-agent {name} issue list --target <t> [--project <id>] [<filters>] [--mine] [--since <when>] [--sort updated] [--assignee <who>] [--author <who>] [--limit n] [--offset n]` lists issues, newest first, one short item each; with `--json` the next-page cursor and any note are in the `message` field (read)\n\
              - `sgw-agent {name} issue search --target <t> --query <text> [same options]` finds issues by subject, description and notes; a Redmine without the any_searchable filter answers the plain listing instead, so check what comes back (read)\n\
              - `sgw-agent {name} issue show --target <t> --id <n>` shows an issue with its notes (read)\n\
@@ -2033,7 +2053,14 @@ impl Builtin for Redmine {
              - `sgw-agent {name} issue comment --target <t> --id <n> --text <text> [--private]` adds a note (comment)\n\
              - `sgw-agent {name} issue status --target <t> --id <n> --status <name>` changes the status (status)\n\
              - `sgw-agent {name} issue update --target <t> --id <n> --set <field>=<value>...` sets the fields the target names (update)\n\
-             - `sgw-agent {name} issue create --target <t> --subject <text> [--description <text>] [--tracker <id>] [--priority <id>] [--project <id>]` creates an issue (create)\n\n\
+             - `sgw-agent {name} issue create --target <t> --subject <text> [--description <text>] [--tracker <id>] [--priority <id>] [--project <id>]` creates an issue (create)\n\
+             - `sgw-agent {name} time list --target <t> [<time filters>] [--limit n] [--offset n]` lists time entries, one a line: id, date, hours, user (id), activity, issue, comment; the page's total hours and where to go on are in the message (time_read)\n\
+             - `sgw-agent {name} time show --target <t> --id <n>` shows a time entry (time_read)\n\
+             - `sgw-agent {name} time activities --target <t> [--project <id>]` lists the site's activities `--activity` takes (not a project's own), one a line: id, name (time_read)\n\
+             - `sgw-agent {name} time summary --target <t> [<time filters>] [--by user,activity] [--columns day|week|month|year] [--csv]` hours by criteria (nested, outermost first: user, activity, project; and issue, version, tracker, category, status on a target that also grants read) and by period (default month), with a total column and a total row, as Redmine's spent-time report; a text table, `--csv`, or `--json` (time_read)\n\
+             - `sgw-agent {name} time log --target <t> [--issue <n>] [--project <id>] --hours <h> [--date <d>] [--activity <name>] [--comment <text>]` logs time on an issue (else on the project), as the Redmine account of the API key only (time_log)\n\
+             - `sgw-agent {name} time update --target <t> --id <n> [--hours <h>] [--date <d>] [--activity <name>] [--comment <text>]` changes a time entry of that account only (time_log)\n\n\
+             `<time filters>`: `--project <id>`, `--issue <n>` (in the target), `--user me|<id>`, `--from <d>`, `--to <d>` (spent on or after, on or before), `--activity <name or id>`, `--tz <zone>`. A date `<d>` is `2026-12-01`, `today` or `yesterday` (in `--tz`, else the sidecar's zone, else UTC); `time log` without `--date` logs today. Hours are `1.5` or `1:30`. An entry outside the target, its own project's or its issue's, is left out of a listing and of every total, and refused by id. `time summary` reads every page of Redmine's time entries, within a budget per call; past it the call fails with no partial table: narrow it with `--from`/`--to` and the other filters. `time log --user` takes `me` alone: time for another person is refused, and `time update` refuses another person's entry.\n\n\
              `--since <when>`: changed at or after it: a date, its midnight in the zone in use (`2026-12-01`), a date-time with its zone (`2026-12-01T09:00+09:00`), or a span back from now (`12h`, `3d`, `2w`). `--sort updated`: newest change first, then the highest id; a change made while paging can move an issue to another page. `<who>` is `me`, `none` (`--assignee` only), or a Redmine user id, as an item's `assignee_id` / `author_id` shows it; `--updated-by` is refused (Redmine's API has no filter for it).\n\n\
              `<filters>`, any of: `--status open|closed|all|<name>` (default open), `--type <tracker>`, `--priority <name>`, `--version <target version>`, `--label <issue category>`, `--parent <issue number>` (its children), `--due overdue` (due before today) or `--due before:<date>` (before that day), `--created-since <when>`, `--tz <zone>` (`Asia/Tokyo`, `+09:00`: the zone dates are read in; default the sidecar's, else UTC; a reply read in another zone says so). Names are Redmine's, as it writes them (another case is taken when it names only one), or the id `meta` prints; a tracker, version or category is the listed project's own. Each item is short: `id`, `subject`, `type`, `status`, `priority`, `assignee` and `assignee_id`, `author` and `author_id`, `due`, `updated`, and `line`, all of it on one line; `issue show` has the rest. Redmine's listing does not say who made the last change.\n\n\
              `--project` is a Redmine project identifier inside the target; without it, the target's own project. A listing gives no total. A page that ends with `more: --offset <n>` has more: ask again with that `--offset` (or `--next`, the same) and the same options. Without it, the listing is complete; a page can be empty and still have more (its issues were outside the target, or before `--since` on an older Redmine that filters by date only: a line says so). A Redmine that ignores a filter (an issue it answers does not match) is refused rather than believed: leave that option out. An issue outside the target is refused (403) or left out; that is the configuration, not a fault to work around.\n"
@@ -2087,12 +2114,12 @@ impl Builtin for Redmine {
         vec![
             command(
                 "meta",
-                "List the values the filters take: trackers, statuses, priorities, versions, categories, with their ids",
+                "List the values the filters take, with their ids: trackers, statuses, priorities, versions, categories, activities",
                 "read",
                 vec![
                     arg(
                         "kind",
-                        "Only one kind: tracker, status, priority, version or category",
+                        "Only one kind: tracker, status, priority, version, category or activity",
                         ArgKind::String,
                         false,
                     ),
@@ -2164,6 +2191,9 @@ impl Builtin for Redmine {
                 ],
             ),
         ]
+        .into_iter()
+        .chain(time::commands(project))
+        .collect()
     }
 
     fn credentials(&self, _deployment: Option<&str>) -> Vec<&'static str> {
@@ -2251,6 +2281,9 @@ impl Builtin for Redmine {
         if call.command == "meta" {
             meta_kinds(call)?;
         }
+        if call.command.starts_with("time ") {
+            return time::locate(&mut r).await;
+        }
         let scope = match call.command {
             "issue show" | "issue comment" | "issue status" | "issue update" => {
                 let id = id_arg(call)?;
@@ -2278,6 +2311,12 @@ impl Builtin for Redmine {
             "issue status" => self.issue_status(&mut r).await,
             "issue update" => self.issue_update(&mut r).await,
             "issue create" => self.issue_create(&mut r).await,
+            "time list" => time::list(&mut r).await,
+            "time show" => time::show(&mut r).await,
+            "time summary" => time::summary(&mut r).await,
+            "time activities" => time::activities_cmd(&mut r).await,
+            "time log" => time::log(&mut r).await,
+            "time update" => time::update(&mut r).await,
             other => Err(fail(StatusCode::NOT_FOUND, format!("no command {other}"))),
         }
     }

@@ -366,6 +366,7 @@ impl CommandSidecar {
             target: Some(WireTarget {
                 name: name.to_string(),
                 settings: settings.clone(),
+                grants: None,
             }),
             service: self.service.clone(),
             targets: Vec::new(),

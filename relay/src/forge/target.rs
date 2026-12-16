@@ -41,6 +41,21 @@ pub struct WireTarget {
     pub name: String,
     #[serde(default)]
     pub settings: Map<String, Value>,
+    /// #903: the permissions the target grants in effect, after its own deny and the
+    /// project-wide one (#849), on a command's call. `None`: not said (a gateway before 0.3.6, or
+    /// a call that is not a command's), which a kind takes as granting nothing more than the
+    /// command's own permission
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Vec<String>>,
+}
+
+impl WireTarget {
+    /// #903: whether the gateway said the target grants `permission`. Not said is not granted.
+    pub fn grants(&self, permission: &str) -> bool {
+        self.grants
+            .as_ref()
+            .is_some_and(|g| g.iter().any(|p| p == permission))
+    }
 }
 
 /// Where an item is, as the sidecar read it from the service.

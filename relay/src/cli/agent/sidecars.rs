@@ -244,7 +244,7 @@ pub struct Call {
     pub json: bool,
     /// #685: the command returns a file; where to write it, and whether over one that exists
     pub file: Option<FileOut>,
-    /// #709: a command that reads (its permission is `read`): an empty reply prints as
+    /// #709: a command that reads ([`reads`]): an empty reply prints as
     /// `(no results)`. A write whose item the gateway held back answers with no item too, and
     /// that is not an empty listing
     pub listing: bool,
@@ -252,6 +252,15 @@ pub struct Call {
 
 /// #709: the permission a target grants reading by, in every built-in kind
 const READ: &str = "read";
+
+/// #903: the built-in kinds' other permissions that only read (Redmine's spent time)
+const READS: &[&str] = &[READ, "time_read"];
+
+/// #709: whether a command with this permission reads, so that an empty reply prints as
+/// `(no results)`: one of [`READS`], named one by one (a plugin's `*_read` may write).
+pub fn reads(permission: &str) -> bool {
+    READS.contains(&permission)
+}
 
 /// #670: the CLI's flag for a reply as JSON
 const JSON_ARG: &str = "json";
@@ -362,7 +371,7 @@ pub fn matched(matches: &ArgMatches, list: &RelayList) -> Option<Call> {
         local: None,
         json,
         file,
-        listing: c.spec.permission == READ,
+        listing: reads(&c.spec.permission),
     })
 }
 
