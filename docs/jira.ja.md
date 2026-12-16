@@ -428,6 +428,14 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
 
 ## 既知の制限（0.3.x）
 
+- **HTTP Basic 認証の奥にあるサイトには届かない。** `credentials.basic_username` / `basic_password`
+  （0.3.6+、[docs/redmine.ja.md](redmine.ja.md#http-basic-認証の奥にあるサイト)）は Jira では断る。
+  Jira 自身の資格情報が `Authorization` を使う（Data Center は Bearer トークン、Cloud はメールと
+  API トークンの Basic）。プロキシの Basic 認証が読むのもこのヘッダだけ。プロキシの 401
+  （`WWW-Authenticate: Basic` で、Atlassian の `X-AREQUESTID` が無いもの）は、トークンが断られたとは
+  言わずプロキシのものと伝える。プロキシが守っていないホストで届くようにするか、プロキシで
+  `/rest/` を通してもらう。
+
 - **クエリで課題の有無が分かる場合が残る。** 検索の 400 には決まった文で答えるが、ターゲット外の
   キーの条件（`issuekey = OTHER-5`）は、課題が無ければ 400、あれば空の結果になりうる。0.3.x では
   受け入れる。

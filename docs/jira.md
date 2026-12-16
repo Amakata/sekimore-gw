@@ -497,6 +497,13 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
 
 ## Known limits (0.3.x)
 
+- **No site behind HTTP Basic auth.** `credentials.basic_username` / `basic_password` (0.3.6+, see
+  [docs/redmine.md](redmine.md#a-site-behind-http-basic-auth)) are refused for Jira: its own
+  credential takes `Authorization` (a Bearer token on Data Center, Basic email and API token on
+  Cloud), the one header a proxy's Basic auth reads. A proxy's 401 (`WWW-Authenticate: Basic`,
+  without Atlassian's `X-AREQUESTID`) is still said as the proxy's, not as a refused token. Reach
+  the site by a host the proxy does not guard, or have the proxy let `/rest/` through.
+
 - **A query can still tell whether an issue exists.** A search answers Jira's refusal (400) with a
   fixed text, but a condition on a key outside the target (`issuekey = OTHER-5`) may be a 400 when
   the issue does not exist and an empty result when it does. Accepted for 0.3.x.

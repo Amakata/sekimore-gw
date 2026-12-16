@@ -3843,6 +3843,19 @@ impl Builtin for Jira {
         }
     }
 
+    /// #902: its credential takes `Authorization`
+    fn basic_refused(&self, deployment: Option<&str>) -> Option<&'static str> {
+        Some(super::atlassian_basic_refused(deployment))
+    }
+
+    fn own_unauthorized(
+        &self,
+        deployment: Option<&str>,
+        headers: &reqwest::header::HeaderMap,
+    ) -> bool {
+        super::atlassian_own_unauthorized(deployment, headers)
+    }
+
     fn target_schema(&self) -> Option<Value> {
         let props: Vec<(&str, Value)> = SETTINGS
             .iter()

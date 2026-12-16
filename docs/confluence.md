@@ -354,6 +354,13 @@ it is set (`path: /confluence`: `https://<host>/confluence/rest/api/…`, `sgw c
 `path` narrows where on `host` the calls go; the gateway still lets the sidecar reach `host` only.
 Cloud has no `path`.
 
+A site behind HTTP Basic auth at a proxy is not reached: `credentials.basic_username` /
+`basic_password` (0.3.6+, [docs/redmine.md](redmine.md#a-site-behind-http-basic-auth)) are refused
+for Confluence, whose own credential takes `Authorization` (a Bearer token on Data Center, Basic
+email and API token on Cloud), the one header a proxy's Basic auth reads. A proxy's 401
+(`WWW-Authenticate: Basic`, without Atlassian's `X-AREQUESTID`) is said as the proxy's, not as a
+refused token.
+
 A page's ancestors and labels count only where the target looks at them: trees (`trees`,
 `exclude.trees`) need the ancestors, labels (`labels`, `exclude.labels`) the labels. A search
 result without what its target needs (absent, or with a next page of it) is read by id, as

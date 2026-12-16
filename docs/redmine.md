@@ -31,6 +31,8 @@ what to write instead.
          # rate: { per_second: 10, burst: 20 }  # calls to Redmine (default; 429s: docs/sidecar-protocol.md)
          credentials:
            api_key: "{redmine/api_key}"
+           # basic_username: "{redmine/basic_username}"  # 0.3.6+: a site behind HTTP Basic auth (below)
+           # basic_password: "{redmine/basic_password}"
      project:
        permissions:
          redmine:
@@ -81,6 +83,43 @@ what to write instead.
    sgw-agent redmine issue comment --target ops --id 123 --text "Looked at it"
    sgw-agent redmine issue status --target ops --id 123 --status "In Progress"
    ```
+
+## A site behind HTTP Basic auth
+
+0.3.6+ (#902). Some sites put HTTP Basic auth at a reverse proxy in front of Redmine: every call
+without it gets the proxy's 401. Give the instance the proxy's user name and password, as
+references to the secret store like the API key, both or neither:
+
+```yaml
+relay:
+  sidecars:
+    redmine:
+      plugin: redmine
+      host: redmine.example.com
+      credentials:
+        api_key: "{redmine/api_key}"
+        basic_username: "{redmine/basic_username}"
+        basic_password: "{redmine/basic_password}"
+```
+
+```sh
+sgw var set redmine/basic_username
+sgw var set redmine/basic_password --secret
+```
+
+`sgw login` asks for them as for the API key (skippable on an `optional: true` sidecar).
+
+- They travel as `Authorization: Basic …` on every call of that instance, beside
+  `X-Redmine-API-Key`, to its `host` only: not to another instance or host, and not on a redirect
+  (none is followed). Redmine reads the API key first, so a proxy that passes `Authorization` on
+  does not change who the sidecar signs in as.
+- Each instance has its own: `redmine` and `redmine-legacy` on two sites take
+  `{redmine/basic_…}` and `{redmine-legacy/basic_…}`.
+- A 401 whose `WWW-Authenticate` asks for Basic and is not Redmine's own (`realm="Redmine API"`) is
+  the proxy's. `sgw check` and the agent say so (`… asks for HTTP Basic auth (401,
+  WWW-Authenticate: Basic): a proxy in front of the service …`, or `… refused the HTTP Basic
+  credentials …` when they are wrong), not that the API key was refused.
+- A user name with `:` cannot be sent (Basic auth has no way to carry it).
 
 ## Targets
 
