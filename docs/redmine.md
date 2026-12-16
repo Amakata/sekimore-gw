@@ -269,9 +269,10 @@ more: --offset 2
   the report heads them (`2026-12-01`, `2026-49` the ISO week, `2026-1` the month, `2026`). Past
   100 columns, as the report stops, the call is refused: narrow the dates or take wider columns.
 - A `Total time` column and a `Total time` row. Hours have two decimals.
-- A text table, `--csv` (one CSV row a line, a header first), or `--json` (an item a row:
-  `kind` `header`, `row` or `total`; a row's `level`, `criteria`, `hours` by column, `total`).
-  With `--json`, `--csv` changes only each item's `line`.
+- A text table, then a line with the count of entries and their hours; `--csv` (the header and
+  the rows, nothing after them); or `--json` (an item a row: `kind` `header`, `row` or `total`;
+  a row's `level`, `criteria` with the values of the rows above it too, `hours` by column,
+  `total`). With `--json`, `--csv` changes only each item's `line`.
 
 ```text
 User        Activity     2026-11  2026-12  Total time
@@ -289,7 +290,7 @@ The report has no JSON API (only its HTML page and `report.csv`), so the summary
 `/time_entries.json`, read to its end: every page, and the issues of the entries on it, at most
 100 requests and 20 s per call. Past that it fails, saying so, with no partial table: narrow it
 with the filters. When the entries change while they are read (Redmine's count and what was
-read differ), it fails (409): run it again.
+read differ, or an entry comes on two pages), it fails (409): run it again.
 
 `time log` logs time on `--issue`, else on the project (`--project`, else the target's), as the
 Redmine account the API key signs in as, and no other: no `user_id` is ever sent, and `--user`
@@ -308,6 +309,9 @@ is read back, and what Redmine did not take is said.
 - A time entry is placed by its own project and, on an issue, by the issue's project too. One
   outside the target is left out of a listing and of every total (the summary's included),
   refused by id, and not written. `time update` reads the entry again just before it writes.
+- `time_read` shows what an entry's issue is: `--by issue` prints its tracker, number and
+  subject, and `--by version|tracker|category|status` its values, on a target that may not have
+  `read`. A target that should not see issues should not have `time_read` either.
 - `transitions` and `fields` are checked by the sidecar (the gateway sends the target's settings).
 - A status or field Redmine silently drops is read back and said, not reported as done. An update
   Redmine took none of is an error. The read-back compares in Redmine's forms (`1:30` and `1.5`

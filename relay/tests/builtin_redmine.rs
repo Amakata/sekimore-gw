@@ -136,6 +136,9 @@ struct Mock {
     time_page_cap: Option<usize>,
     /// #903: the bodies of every POST and PUT of a time entry, as sent
     time_bodies: Vec<Value>,
+    /// #903: a Redmine whose order moves while it is paged: a later page starts one early, as
+    /// when an entry is added on top
+    time_unstable: bool,
 }
 
 /// #903: the time entry activities, as `/enumerations/time_entry_activities.json` lists them
@@ -478,9 +481,14 @@ impl Mock {
                 let limit: usize = q.get("limit").map_or(25, |l| l.parse().unwrap());
                 let limit = limit.min(self.time_page_cap.unwrap_or(100));
                 let offset: usize = q.get("offset").map_or(0, |o| o.parse().unwrap());
+                let from = if self.time_unstable {
+                    offset.saturating_sub(1)
+                } else {
+                    offset
+                };
                 let page: Vec<Value> = ids
                     .into_iter()
-                    .skip(offset)
+                    .skip(from)
                     .take(limit)
                     .map(|id| self.time_entry_json(id))
                     .collect();
@@ -3299,7 +3307,6 @@ async fn an_entry_outside_the_target_is_refused_and_left_out() {
             "PLATFORM,1.00,1.00",
             "PLATFORM-API,2.00,2.00",
             "Total time,3.00,3.00",
-            "2 entries, 3.00 h, every page read",
         ],
         "{out}"
     );
@@ -3530,7 +3537,6 @@ async fn the_summary_totals_by_criteria_and_period() {
             "Design,,,5.00,5.00",
             "Development,,,3.00,3.00",
             "Total time,,,8.00,8.00",
-            "5 entries, 8.00 h, every page read",
         ],
         "{out}"
     );
@@ -3557,7 +3563,6 @@ async fn the_summary_totals_by_criteria_and_period() {
             ",Ann,3.00,3.00",
             ",Bot,2.00,2.00",
             "Total time,,8.00,8.00",
-            "5 entries, 8.00 h, every page read",
         ],
         "{out}"
     );
@@ -3595,6 +3600,19 @@ async fn the_summary_totals_by_criteria_and_period() {
         ])
     );
     assert_eq!(items[1]["criteria"], json!({"user": "Ann"}));
+    // a nested row carries the rows above it
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[&base[..], &["--by", "user,activity", "--json"]].concat(),
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    let nested: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(nested["items"][2]["level"], 1);
+    assert_eq!(
+        nested["items"][2]["criteria"],
+        json!({"user": "Ann", "activity": "Design"})
+    );
     assert_eq!(
         items[1]["hours"],
         json!({"2026-12-01": 0.5, "2026-12-02": 3.0})
@@ -3607,7 +3625,19 @@ async fn the_summary_totals_by_criteria_and_period() {
     r.mock.lock().unwrap().time_page_cap = Some(2);
     let (code, out, err) = sgw_agent(&cli, &[&base[..], &["--by", "user", "--csv"]].concat()).await;
     assert_eq!(code, 0, "{err}");
-    assert!(out.contains("\nTotal time,1.50,6.50,8.00\n"), "{out}");
+    assert!(out.ends_with("\nTotal time,1.50,6.50,8.00\n"), "{out}");
+
+    // an entry on two pages (Redmine's order moved under the walk): no total, but a refusal
+    r.mock.lock().unwrap().time_unstable = true;
+    let (code, out, err) = sgw_agent(&cli, &[&base[..], &["--by", "user"]].concat()).await;
+    assert_ne!(code, 0, "{out}");
+    assert!(
+        err.contains(
+            "the time entries changed while they were read (time entry #103 came on two pages)"
+        ),
+        "{err}"
+    );
+    r.mock.lock().unwrap().time_unstable = false;
 
     // nothing in the range: a line saying so
     let (code, out, err) = sgw_agent(&cli, &[&base[..], &["--from", "2027-01-01"]].concat()).await;

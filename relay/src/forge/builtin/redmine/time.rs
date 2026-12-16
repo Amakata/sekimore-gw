@@ -366,8 +366,21 @@ async fn activities(r: &mut Redmine_<'_>) -> Result<Vec<Value>, WireError> {
 }
 
 async fn activity_id(r: &mut Redmine_<'_>, wanted: &str) -> Result<u64, WireError> {
+    Ok(activity(r, wanted).await?.0)
+}
+
+/// An activity's id and name. A project may have an activity of its own in place of the site's
+/// of the same name (another id), so a filter takes either.
+async fn activity(r: &mut Redmine_<'_>, wanted: &str) -> Result<(u64, String), WireError> {
     let xs = activities(r).await?;
-    super::pick_in(&xs, "activity", "the time entry activities", wanted)
+    let id = super::pick_in(&xs, "activity", "the time entry activities", wanted)?;
+    let name = xs
+        .iter()
+        .find(|x| int(&x["id"]) == Some(id))
+        .and_then(|x| x["name"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    Ok((id, name))
 }
 
 /// The id of the account the API key signs in as.
@@ -516,11 +529,19 @@ fn listed(e: &Value) -> Value {
 
 /// Whether an entry is one the filters asked for: Redmine is asked with them, and what it
 /// answers is held to them again, so a Redmine that ignores one does not widen the listing.
-fn matches(e: &Value, f: &TimeFilters, user: Option<u64>, activity: Option<u64>) -> bool {
+fn matches(
+    e: &Value,
+    f: &TimeFilters,
+    user: Option<u64>,
+    activity: Option<&(u64, String)>,
+) -> bool {
     let date = e["spent_on"].as_str().unwrap_or_default();
     f.issue.is_none_or(|i| int(&e["issue"]["id"]) == Some(i))
         && user.is_none_or(|u| int(&e["user"]["id"]) == Some(u))
-        && activity.is_none_or(|a| int(&e["activity"]["id"]) == Some(a))
+        && activity.is_none_or(|(id, name)| {
+            int(&e["activity"]["id"]) == Some(*id)
+                || (!name.is_empty() && e["activity"]["name"].as_str() == Some(name.as_str()))
+        })
         && f.from.as_deref().is_none_or(|from| date >= from)
         && f.to.as_deref().is_none_or(|to| date <= to)
 }
@@ -529,7 +550,7 @@ fn matches(e: &Value, f: &TimeFilters, user: Option<u64>, activity: Option<u64>)
 struct Query {
     pairs: Vec<(String, String)>,
     user: Option<u64>,
-    activity: Option<u64>,
+    activity: Option<(u64, String)>,
 }
 
 async fn query(r: &mut Redmine_<'_>, f: &TimeFilters, project: u64) -> Result<Query, WireError> {
@@ -552,10 +573,10 @@ async fn query(r: &mut Redmine_<'_>, f: &TimeFilters, project: u64) -> Result<Qu
         pairs.push(("user_id".into(), u.to_string()));
     }
     let activity = match &f.activity {
-        Some(a) => Some(activity_id(r, a).await?),
+        Some(a) => Some(activity(r, a).await?),
         None => None,
     };
-    if let Some(a) = activity {
+    if let Some((a, _)) = &activity {
         pairs.push(("activity_id".into(), a.to_string()));
     }
     if let Some(i) = f.issue {
@@ -635,6 +656,8 @@ fn h(x: f64) -> String {
 
 /// One read page of entries, the entries the target takes, and where to go on.
 struct Page {
+    /// Every entry Redmine answered, by id, before anything was left out
+    ids: Vec<u64>,
     taken: Vec<(Value, ItemScope)>,
     left_out: Vec<(Value, ItemScope)>,
     got: i64,
@@ -664,13 +687,14 @@ async fn read_page(
     ids.sort_unstable();
     let issues = issues_of(r, &ids, walk, read).await?;
     let mut page = Page {
+        ids: entries.iter().filter_map(|e| int(&e["id"])).collect(),
         taken: Vec::new(),
         left_out: Vec::new(),
         got: entries.len() as i64,
         total: v["total_count"].as_i64(),
     };
     for mut e in entries {
-        if !matches(&e, f, q.user, q.activity) {
+        if !matches(&e, f, q.user, q.activity.as_ref()) {
             continue;
         }
         let (scope, ok) = place(r, &e, &issues).await?;
@@ -963,7 +987,8 @@ pub(super) async fn update(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
             "hours",
             after["hours"]
                 .as_f64()
-                .is_some_and(|y| (x - y).abs() < 1e-6),
+                // Redmine may keep 1:20 as 1.33
+                .is_some_and(|y| (x - y).abs() < 0.005 + 1e-9),
         );
     }
     if let Some(d) = &date {
@@ -1038,6 +1063,8 @@ fn value_of(e: &Value, criterion: &str) -> (String, String) {
 struct Row {
     level: usize,
     label: String,
+    /// The labels of the rows above it and its own, outermost first
+    path: Vec<String>,
     hours: BTreeMap<String, f64>,
     total: f64,
 }
@@ -1050,7 +1077,8 @@ struct Counted<'a> {
 }
 
 /// The rows under one level, outermost first: each value with its hours, then the rows under it.
-fn rows(entries: &[&Counted<'_>], by: &[&str], level: usize, out: &mut Vec<Row>) {
+fn rows(entries: &[&Counted<'_>], by: &[&str], above: &[String], out: &mut Vec<Row>) {
+    let level = above.len();
     if level >= by.len() {
         return;
     }
@@ -1075,13 +1103,16 @@ fn rows(entries: &[&Counted<'_>], by: &[&str], level: usize, out: &mut Vec<Row>)
             *hours.entry(c.period.clone()).or_default() += c.hours;
             total += c.hours;
         }
+        let mut path = above.to_vec();
+        path.push(label.clone());
         out.push(Row {
             level,
             label,
+            path: path.clone(),
             hours,
             total,
         });
-        rows(&members, by, level + 1, out);
+        rows(&members, by, &path, out);
     }
 }
 
@@ -1113,8 +1144,19 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
     let mut read = 0usize;
     let mut offset = 0i64;
     let mut first_total: Option<i64> = None;
+    let mut seen: HashSet<u64> = HashSet::new();
+    let changed = |why: String| {
+        fail(
+            StatusCode::CONFLICT,
+            format!("the time entries changed while they were read ({why}); run it again"),
+        )
+    };
     loop {
         let page = read_page(r, &q, &f, PAGE_MAX, offset, &mut walk, read).await?;
+        // an entry on two pages: Redmine's order moved under the walk, and one may be missed
+        if let Some(twice) = page.ids.iter().find(|id| !seen.insert(**id)) {
+            return Err(changed(format!("time entry #{twice} came on two pages")));
+        }
         read += page.got as usize;
         first_total = first_total.or(page.total);
         left_out += page.left_out.len();
@@ -1126,12 +1168,7 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
                 // changed while they were read and no total is given
                 if let Some(t) = page.total.or(first_total) {
                     if t != read as i64 || first_total != page.total {
-                        return Err(fail(
-                            StatusCode::CONFLICT,
-                            format!(
-                                "the time entries changed while they were read (Redmine counted {t}, {read} were read); run it again"
-                            ),
-                        ));
+                        return Err(changed(format!("Redmine counted {t}, {read} were read")));
                     }
                 }
                 break;
@@ -1199,7 +1236,7 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
         .collect();
     let refs: Vec<&Counted<'_>> = counted.iter().collect();
     let mut body: Vec<Row> = Vec::new();
-    rows(&refs, &by, 0, &mut body);
+    rows(&refs, &by, &[], &mut body);
     let mut total_hours: BTreeMap<String, f64> = BTreeMap::new();
     for c in &counted {
         *total_hours.entry(c.period.clone()).or_default() += c.hours;
@@ -1237,7 +1274,10 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
     table.push((json!({"kind": "header", "columns": header}), header.clone()));
     for row in &body {
         let mut crit = Map::new();
-        crit.insert(by[row.level].to_string(), Value::from(row.label.clone()));
+        // the whole path, so a row is read without the rows above it
+        for (c, label) in by.iter().zip(&row.path) {
+            crit.insert(c.to_string(), Value::from(label.clone()));
+        }
         table.push((
             json!({"kind": "row", "level": row.level, "criteria": crit, "hours": rounded(&row.hours), "total": round(row.total)}),
             cells(Some(row.level), &row.label, &row.hours, row.total),
@@ -1316,7 +1356,8 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
     message.extend(zone_line(r.call)?);
     Ok(Outcome {
         items,
-        message: Some(message.join("\n")),
+        // CSV is the rows alone: a line after them would be read as one more
+        message: (!csv).then(|| message.join("\n")),
         ..Outcome::default()
     })
 }
