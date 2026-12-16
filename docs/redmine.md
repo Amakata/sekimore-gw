@@ -3,7 +3,8 @@
 [日本語](redmine.ja.md)
 
 A [built-in command sidecar](sidecar-protocol.md#built-in-sidecars) (#595): the agent reads and
-writes Redmine issues and wiki pages, only in the Redmine projects `config.yml` names.
+writes Redmine issues and wiki pages, and reads and logs spent time, only in the Redmine
+projects `config.yml` names.
 **Experimental in 0.3.x.** Off unless `relay.sidecars.<name>` has `plugin: redmine`.
 `builtin: redmine`, its older spelling, and a Redmine service written by hand into
 `docker-compose.relay.yml` or `compose.local.yml` still work in 0.3.x but are **deprecated and
@@ -80,6 +81,9 @@ what to write instead.
    sgw-agent redmine wiki show --target ops --page Runbook
    sgw-agent redmine issue comment --target ops --id 123 --text "Looked at it"
    sgw-agent redmine issue status --target ops --id 123 --status "In Progress"
+   sgw-agent redmine time list --target ops --user me --from 2026-12-01
+   sgw-agent redmine time summary --target ops --by user,activity --columns week
+   sgw-agent redmine time log --target ops --issue 123 --hours 1:30 --activity Development
    ```
 
 ## Targets
@@ -91,7 +95,7 @@ what to write instead.
 | `exclude` | Subprojects taken out, each with everything under it. Needs `subprojects: true`. An exclusion wins |
 | `transitions` | For `status`: `{from: [to, …]}`, status names or ids (#716), `*` for any from. Without it: whatever Redmine's workflow allows |
 | `fields` | For `update`: the fields it may set (below). Without it: none |
-| `allow` / `deny` | `read`, `comment`, `status`, `update`, `create`. None implies another |
+| `allow` / `deny` | `read`, `comment`, `status`, `update`, `create`, `time_read`, `time_log` (#903). None implies another |
 
 To take a permission off every target at once, deny it project-wide as `redmine:<permission>` (`deny: [redmine:comment]` under `relay.project.permissions`). A plugin instance is named by its own name (`redmine-legacy:comment`), and the deny reaches that instance's targets alone. `whoami` leaves it out, and a call is refused (403) naming the deny (#849).
 
@@ -110,7 +114,7 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 
 | Command | Permission |
 |---|---|
-| `meta [--kind tracker\|status\|priority\|version\|category] [--project <id>]` (#716) | `read` |
+| `meta [--kind tracker\|status\|priority\|version\|category\|activity] [--project <id>]` (#716) | `read` |
 | `issue list [--project <id>] [--status open\|closed\|all] [--mine] [--limit n] [--offset n]` — `--next n` is the same as `--offset n` (#844), as Jira's lists continue | `read` |
 | `issue search --query <text> [same options]` | `read` |
 | `issue show --id <n>` (with its notes) | `read` |
@@ -120,6 +124,11 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 | `issue status --id <n> --status <name>` | `status` |
 | `issue update --id <n> --set <field>=<value>...` | `update` |
 | `issue create --subject <text> [--description …] [--tracker <id>] [--priority <id>] [--project <id>]` | `create` |
+| `time list [<time filters>] [--limit n] [--offset n]` (#903) | `time_read` |
+| `time show --id <n>` | `time_read` |
+| `time summary [<time filters>] [--by <criteria>] [--columns day\|week\|month\|year] [--csv]` | `time_read` |
+| `time log [--issue <n>] [--project <id>] --hours <h> [--date <d>] [--activity <name>] [--comment <text>]` | `time_log` |
+| `time update --id <n> [--hours <h>] [--date <d>] [--activity <name>] [--comment <text>]` | `time_log` |
 
 `--project` names a project inside the target; without it, the target's own.
 
@@ -144,7 +153,7 @@ category 42 画面
 ```
 
 `--json` gives `kind`, `id` (a string, as Jira's), `name`, `closed`, `shared`. A bad `--kind` is refused before Redmine
-is asked.
+is asked. `activity` lists the time entry activities in use (#903), the site's.
 
 ### Recent change and people
 
@@ -213,6 +222,82 @@ Short (#676): `id`, `subject`, `type`, `status`, `priority`, `assignee` and `ass
 
 `issue show` has the whole issue, its description and notes.
 
+### Spent time (#903)
+
+Its own permissions: `time_read` (`time list`, `time show`, `time summary`) and `time_log`
+(`time log`, `time update`). Neither is implied by `read` or `update`, nor implies them; a
+project-wide `deny: [redmine:time_log]` takes logging off every target.
+
+`<time filters>`, on `time list` and `time summary`:
+
+| Option | Meaning | Redmine filter |
+|---|---|---|
+| `--project <id>` | A project inside the target (default: the target's) | `project_id`, `subproject_id=!*\|*` |
+| `--issue <n>` | The entries on that issue, which must be in the target | `issue_id` |
+| `--user me\|<id>` | The entries of that user | `user_id` |
+| `--from <d>`, `--to <d>` | Spent on or after, on or before | `from`, `to` |
+| `--activity <name or id>` | An activity (`meta --kind activity`) | `activity_id` |
+| `--tz <zone>` | The zone `today` and `yesterday` are read in | — |
+
+- A date `<d>` is `2026-12-01`, `today` or `yesterday`. `today` is in `--tz`, else
+  `relay.sidecars.<name>.timezone`, else UTC; `time log` without `--date` logs today in it. A
+  date of Redmine's (`spent_on`) is a day, never moved between zones.
+- Hours are `1.5` or `1:30`, more than 0 and under 1000. A comment is at most 1024 characters.
+- What Redmine answers is held to the filters again, so a Redmine that ignores one does not
+  widen the listing.
+
+`time list` prints one entry a line, newest day first, Redmine's order, then the page's total:
+
+```text
+104 2026-12-02 1.00h | Bot (1) | Development | #14
+101 2026-12-01 2.00h | Bot (1) | Design | no issue | plan
+total 3.00 h in 2 entries on this page
+more: --offset 2
+```
+
+`--json` gives `id`, `date`, `hours`, `user`, `user_id`, `activity`, `activity_id`, `issue`,
+`project`, `comment`, `line`. `time show` has the entry as Redmine answers it.
+
+`time summary` is Redmine's spent-time report (Spent time → Report):
+
+- `--by` takes one or more of `user`, `activity`, `issue`, `version`, `tracker`, `category`,
+  `status`, `project`, outermost first (`--by user,activity`), as the report's "Add" criteria.
+  `version`, `tracker`, `category` and `status` are the issue's (its target version and current
+  status); an entry without an issue is `[none]`, listed last. Rows are sorted by name.
+- `--columns day|week|month|year` (default `month`, as the report's): a column for every period
+  from `--from` (else the first entry) to `--to` (else the last), the empty ones too, headed as
+  the report heads them (`2026-12-01`, `2026-49` the ISO week, `2026-1` the month, `2026`). Past
+  100 columns, as the report stops, the call is refused: narrow the dates or take wider columns.
+- A `Total time` column and a `Total time` row. Hours have two decimals.
+- A text table, `--csv` (one CSV row a line, a header first), or `--json` (an item a row:
+  `kind` `header`, `row` or `total`; a row's `level`, `criteria`, `hours` by column, `total`).
+  With `--json`, `--csv` changes only each item's `line`.
+
+```text
+User        Activity     2026-11  2026-12  Total time
+Ann                                  3.50        3.50
+            Design                   3.00        3.00
+            Development              0.50        0.50
+Bot                         1.50     3.00        4.50
+            Design                   2.00        2.00
+            Development     1.50     1.00        2.50
+Total time                  1.50     6.50        8.00
+5 entries, 8.00 h, every page read
+```
+
+The report has no JSON API (only its HTML page and `report.csv`), so the summary is built from
+`/time_entries.json`, read to its end: every page, and the issues of the entries on it, at most
+100 requests and 20 s per call. Past that it fails, saying so, with no partial table: narrow it
+with the filters. When the entries change while they are read (Redmine's count and what was
+read differ), it fails (409): run it again.
+
+`time log` logs time on `--issue`, else on the project (`--project`, else the target's), as the
+Redmine account the API key signs in as, and no other: no `user_id` is ever sent, and `--user`
+takes only `me` (or that account's own id). `time update` changes only that account's entries:
+another user's is refused (403) before anything is written, whatever Redmine would allow. It
+changes hours, date, activity and comment; not the issue, the project or the user. What was set
+is read back, and what Redmine did not take is said.
+
 ## What holds it to the target
 
 - Every command first locates what it acts on (the project, or the issue's project); the gateway
@@ -220,6 +305,9 @@ Short (#676): `id`, `subject`, `type`, `status`, `priority`, `assignee` and `ass
 - A listing asks Redmine with `subproject_id=!*` unless the target has `subprojects: true`; the
   gateway still drops each issue outside the target. No total is passed on: a page with more behind it says `more: --offset <n>`, judged from what Redmine answered before anything was dropped, so a page can be empty and still have more. `--query` may not hold `|` (Redmine splits a value there).
 - A write reads the issue again and holds it to the target itself just before it writes.
+- A time entry is placed by its own project and, on an issue, by the issue's project too. One
+  outside the target is left out of a listing and of every total (the summary's included),
+  refused by id, and not written. `time update` reads the entry again just before it writes.
 - `transitions` and `fields` are checked by the sidecar (the gateway sends the target's settings).
 - A status or field Redmine silently drops is read back and said, not reported as done. An update
   Redmine took none of is an error. The read-back compares in Redmine's forms (`1:30` and `1.5`
@@ -265,3 +353,15 @@ With `path` set (`path: /redmine`), every call below goes under it
 | `PUT /issues/<id>.json` `{"issue": {<fields>, "custom_fields": [{"id", "value"}]}}`, read back | `issue update` |
 | `POST /issues.json` `{"issue": {"project_id", "subject", "description", "tracker_id", "priority_id"}}` | `issue create` |
 | `GET /projects/<id>/wiki/index.json`, `GET /projects/<id>/wiki/<title>[/<version>].json` | `wiki list`, `wiki show` |
+| `GET /time_entries.json?project_id=&subproject_id=!*\|*&user_id=&activity_id=&issue_id=&from=&to=&limit=&offset=` → `time_entries`, `total_count` | `time list`, `time summary` (#903) |
+| `GET /issues.json?issue_id=<id>,<id>…&status_id=*&limit=100`, else `GET /issues/<id>.json` one by one | the entries' issues: where they are, and the summary's criteria |
+| `GET /time_entries/<id>.json` → `time_entry` | `time show`, `time update`, locate |
+| `GET /enumerations/time_entry_activities.json` → `time_entry_activities` | `--activity`, `meta --kind activity` |
+| `GET /users/current.json` → `user.id` | `time log`, `time update`, `--user me` |
+| `POST /time_entries.json` `{"time_entry": {"issue_id" or "project_id", "spent_on", "hours", "activity_id", "comments"}}` | `time log` |
+| `PUT /time_entries/<id>.json` `{"time_entry": {"hours", "spent_on", "activity_id", "comments"}}`, read back | `time update` |
+
+The time entry calls follow Redmine's REST API documentation as remembered, not yet confirmed on
+a real instance: the filters of `/time_entries.json` (`subproject_id`, `activity_id`,
+`issue_id`), `issue_id` with several ids on `/issues.json`, and the report's period headings.
+Redmine's `report.csv` (`/projects/<id>/time_entries/report.csv`) is not used.

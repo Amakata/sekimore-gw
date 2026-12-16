@@ -129,6 +129,31 @@ struct Mock {
     /// #718: a Redmine behind a rate limit: every request is answered 429 with this
     /// `Retry-After`
     limited: Option<&'static str>,
+    /// #903: id → time entry (`project_id`, `issue_id`, `user_id`, `activity_id`, `hours`,
+    /// `spent_on`, `comments`)
+    time_entries: BTreeMap<u64, Value>,
+    /// #903: a Redmine whose page of time entries holds at most this many
+    time_page_cap: Option<usize>,
+    /// #903: the bodies of every POST and PUT of a time entry, as sent
+    time_bodies: Vec<Value>,
+}
+
+/// #903: the time entry activities, as `/enumerations/time_entry_activities.json` lists them
+/// (shape from Redmine's API docs, as remembered: `[{id, name, is_default, active}]`); 10 is no
+/// longer in use
+const ACTIVITIES: &[(u64, &str, bool)] = &[
+    (8, "Design", true),
+    (9, "Development", true),
+    (10, "Retired", false),
+];
+
+/// #903: the users time is spent by: 1 is the API key's account
+fn user_name(id: u64) -> String {
+    match id {
+        1 => "Bot".into(),
+        7 => "Ann".into(),
+        n => format!("user {n}"),
+    }
 }
 
 /// #676: two trackers whose names differ only in case, as an instance may have
@@ -229,7 +254,61 @@ impl Mock {
         ]);
         // #675: 14 has a field of several values
         m.issues.get_mut(&14).unwrap()["fields"] = json!({"cf_4": ["a"]});
+        // #903: spent time. 113 is on platform (1) but on issue #12, which is in the excluded
+        // platform-secret: an entry whose issue is outside the target
+        for (id, project, issue, user, activity, hours, on, comments) in [
+            (100, 5, Some(14), 1, 9, 1.5, "2026-11-30", "fix"),
+            (101, 5, None, 1, 8, 2.0, "2026-12-01", "plan"),
+            (
+                102,
+                5,
+                Some(14),
+                7,
+                9,
+                0.5,
+                "2026-12-01",
+                "review, with \"quotes\"",
+            ),
+            (103, 5, None, 7, 8, 3.0, "2026-12-02", ""),
+            (104, 5, Some(14), 1, 9, 1.0, "2026-12-02", ""),
+            (110, 1, Some(10), 1, 9, 1.0, "2026-12-01", ""),
+            (111, 2, Some(11), 7, 9, 2.0, "2026-12-01", ""),
+            (112, 3, Some(12), 1, 9, 4.0, "2026-12-01", ""),
+            (113, 1, Some(12), 1, 9, 8.0, "2026-12-01", ""),
+            (120, 6, Some(15), 1, 9, 5.0, "2026-12-01", ""),
+        ] {
+            m.time_entries.insert(
+                id,
+                json!({"project_id": project, "issue_id": issue, "user_id": user,
+                       "activity_id": activity, "hours": hours, "spent_on": on,
+                       "comments": comments}),
+            );
+        }
         m
+    }
+
+    /// #903: a time entry as Redmine answers it (shape from Redmine's API docs, as remembered)
+    fn time_entry_json(&self, id: u64) -> Value {
+        let e = &self.time_entries[&id];
+        let pid = e["project_id"].as_u64().unwrap();
+        let uid = e["user_id"].as_u64().unwrap();
+        let aid = e["activity_id"].as_u64().unwrap();
+        let mut out = json!({
+            "id": id,
+            "project": {"id": pid, "name": self.projects[&pid].0.to_uppercase()},
+            "user": {"id": uid, "name": user_name(uid)},
+            "activity": {"id": aid, "name": ACTIVITIES.iter().find(|(a, _, _)| *a == aid).map_or("?", |(_, n, _)| n)},
+            "hours": e["hours"],
+            "comments": e["comments"],
+            "spent_on": e["spent_on"],
+            "created_on": "2026-12-01T00:00:00Z",
+            "updated_on": "2026-12-01T00:00:00Z",
+            "custom_fields": [],
+        });
+        if let Some(i) = e["issue_id"].as_u64() {
+            out["issue"] = json!({"id": i});
+        }
+        out
     }
 
     /// #673: Redmine's short filter on a user field, as the mock reads it: `me` (user 1), `!*`
@@ -355,6 +434,116 @@ impl Mock {
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         match (method.as_str(), parts.as_slice()) {
             ("GET", ["users", "current.json"]) => (200, json!({"user": {"id": 1, "login": "bot"}})),
+            // #903: spent time
+            ("GET", ["enumerations", "time_entry_activities.json"]) => (
+                200,
+                json!({"time_entry_activities": ACTIVITIES.iter().map(|(i, n, active)| json!({"id": i, "name": n, "is_default": *i == 9, "active": active})).collect::<Vec<_>>()}),
+            ),
+            ("GET", ["time_entries.json"]) => {
+                let root = q
+                    .get("project_id")
+                    .and_then(|p| self.project_ref(p))
+                    .expect("time entries are listed by project");
+                let all = q.get("subproject_id").map(String::as_str) == Some("*");
+                let eq = |k: &str, v: &Value| {
+                    q.get(k)
+                        .is_none_or(|w| w.parse::<u64>().ok() == v.as_u64() && v.as_u64().is_some())
+                };
+                let mut ids: Vec<u64> = self
+                    .time_entries
+                    .iter()
+                    .filter(|(_, e)| {
+                        let pid = e["project_id"].as_u64().unwrap();
+                        let on = e["spent_on"].as_str().unwrap();
+                        (pid == root || (all && self.under(pid, root)))
+                            && eq("user_id", &e["user_id"])
+                            && eq("activity_id", &e["activity_id"])
+                            && eq("issue_id", &e["issue_id"])
+                            && q.get("from").is_none_or(|f| on >= f.as_str())
+                            && q.get("to").is_none_or(|t| on <= t.as_str())
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                // Redmine's default order: the latest day first
+                ids.sort_by(|a, b| {
+                    let on = |i: &u64| {
+                        self.time_entries[i]["spent_on"]
+                            .as_str()
+                            .unwrap()
+                            .to_string()
+                    };
+                    (on(b), b).cmp(&(on(a), a))
+                });
+                let n = ids.len();
+                let limit: usize = q.get("limit").map_or(25, |l| l.parse().unwrap());
+                let limit = limit.min(self.time_page_cap.unwrap_or(100));
+                let offset: usize = q.get("offset").map_or(0, |o| o.parse().unwrap());
+                let page: Vec<Value> = ids
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|id| self.time_entry_json(id))
+                    .collect();
+                (
+                    200,
+                    json!({"time_entries": page, "total_count": n, "offset": offset, "limit": limit}),
+                )
+            }
+            ("POST", ["time_entries.json"]) => {
+                self.time_bodies.push(body.clone());
+                let b = &body["time_entry"];
+                let issue = b["issue_id"].as_u64();
+                let project = match issue {
+                    Some(i) => self.issues[&i]["project_id"].as_u64().unwrap(),
+                    None => b["project_id"].as_u64().unwrap(),
+                };
+                let id = self.time_entries.keys().max().unwrap() + 1;
+                self.time_entries.insert(
+                    id,
+                    json!({"project_id": project, "issue_id": issue,
+                           // as Redmine does: the key's account unless user_id names another
+                           "user_id": b["user_id"].as_u64().unwrap_or(1),
+                           "activity_id": b["activity_id"].as_u64().unwrap_or(9),
+                           "hours": b["hours"], "spent_on": b["spent_on"],
+                           "comments": b["comments"].as_str().unwrap_or("")}),
+                );
+                (201, json!({"time_entry": self.time_entry_json(id)}))
+            }
+            (m, ["time_entries", f]) if f.ends_with(".json") => {
+                let Some(id) = f
+                    .trim_end_matches(".json")
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|i| self.time_entries.contains_key(i))
+                else {
+                    return (404, Value::Null);
+                };
+                if m == "GET" {
+                    return (200, json!({"time_entry": self.time_entry_json(id)}));
+                }
+                self.time_bodies.push(body.clone());
+                let e = self.time_entries.get_mut(&id).unwrap();
+                for (k, v) in body["time_entry"].as_object().unwrap() {
+                    e[k.as_str()] = v.clone();
+                }
+                (204, Value::Null)
+            }
+            // #903: issues by id, across projects
+            ("GET", ["issues.json"])
+                if q.contains_key("issue_id") && !q.contains_key("project_id") =>
+            {
+                let issues: Vec<Value> = q["issue_id"]
+                    .split(',')
+                    .filter_map(|i| i.parse::<u64>().ok())
+                    .filter(|i| self.issues.contains_key(i))
+                    .map(|i| self.issue_json(i, ""))
+                    .collect();
+                let n = issues.len();
+                (
+                    200,
+                    json!({"issues": issues, "total_count": n, "offset": 0, "limit": 100}),
+                )
+            }
             ("GET", ["trackers.json"]) => (
                 200,
                 json!({"trackers": TRACKERS.iter().chain(MORE_TRACKERS).map(|(i, n)| json!({"id": i, "name": n})).collect::<Vec<_>>()}),
@@ -2572,6 +2761,9 @@ async fn meta_prints_the_project_s_values_one_a_line() {
             "category 40 backend",
             "category 41 frontend",
             "category 42 画面",
+            // #903: the activities in use, not one retired
+            "activity 8 Design",
+            "activity 9 Development",
         ],
         "{out}"
     );
@@ -2863,4 +3055,678 @@ async fn shared_versions_are_those_the_target_sees() {
         let q = listing_queries(&r).pop().unwrap();
         assert!(q.contains(&format!("fixed_version_id={id}")), "{q}");
     }
+}
+
+// ---- #903: spent time ---------------------------------------------------------------------
+
+const TIME_TARGETS: &str = r#"
+      redmine:
+        time-ops: { project: ops, allow: [time_read, time_log] }
+        time-plat: { project: platform, subprojects: true, exclude: [platform-secret], allow: [time_read, time_log] }
+        time-reader: { project: ops, allow: [time_read] }
+        reader: { project: ops, allow: [read] }
+"#;
+
+/// A rate that does not hold a long walk back: the budget is the call's, not the pace's.
+const FAST: &str = "      rate: { per_second: 1000, burst: 1000 }\n";
+
+async fn start_time() -> Run {
+    start_with(SECRET, None, TIME_TARGETS, FAST).await
+}
+
+fn time_writes(r: &Run) -> Vec<String> {
+    writes(r)
+        .into_iter()
+        .filter(|w| w.contains("time_entries"))
+        .collect()
+}
+
+/// `time list` as the agent runs it: no entries, a page that is the whole listing, a page with
+/// more behind it, and the last page; each entry on its line, the page's total hours, and where
+/// to go on.
+#[tokio::test]
+async fn time_list_pages_through_the_entries_on_the_agent_s_terminal() {
+    let r = start_time().await;
+    let cli = cli_for(&r).await;
+    let list = ["redmine", "time", "list", "--target", "time-ops"];
+
+    // no entries: a line saying so, not an empty list as JSON
+    let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--from", "2027-01-01"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "(no results)\n");
+
+    // exactly one page: every entry, the total, and no more
+    let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--limit", "5"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "104 2026-12-02 1.00h | Bot (1) | Development | #14",
+            "103 2026-12-02 3.00h | Ann (7) | Design | no issue",
+            "102 2026-12-01 0.50h | Ann (7) | Development | #14 | review, with \"quotes\"",
+            "101 2026-12-01 2.00h | Bot (1) | Design | no issue | plan",
+            "100 2026-11-30 1.50h | Bot (1) | Development | #14 | fix",
+            "total 8.00 h in 5 entries on this page",
+        ],
+        "{out}"
+    );
+
+    // more pages: the first says where to go on
+    let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--limit", "2"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("104 2026-12-02"), "{out}");
+    assert!(out.contains("\n103 2026-12-02"), "{out}");
+    assert!(
+        out.contains("total 4.00 h in 2 entries on this page\n"),
+        "{out}"
+    );
+    assert!(out.trim_end().ends_with("more: --offset 2"), "{out}");
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[&list[..], &["--limit", "2", "--next", "2"]].concat(),
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("102 2026-12-01"), "{out}");
+    assert!(out.trim_end().ends_with("more: --offset 4"), "{out}");
+
+    // the last page: its entry, and nothing about more
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[&list[..], &["--limit", "2", "--offset", "4"]].concat(),
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "100 2026-11-30 1.50h | Bot (1) | Development | #14 | fix\ntotal 1.50 h in 1 entries on this page\n"
+    );
+
+    // the filters reach Redmine as its own, and what comes back is held to them
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            &list[..],
+            &["--user", "me", "--activity", "development", "--issue", "14"],
+        ]
+        .concat(),
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.lines().count(), 3, "{out}");
+    let q = r
+        .mock
+        .lock()
+        .unwrap()
+        .seen
+        .iter()
+        .rev()
+        .find(|(_, p, _)| p.starts_with("/time_entries.json?"))
+        .unwrap()
+        .1
+        .clone();
+    for part in [
+        "project_id=5&",
+        "subproject_id=%21*",
+        "user_id=1",
+        "activity_id=9",
+        "issue_id=14",
+    ] {
+        assert!(q.contains(part), "{part}: {q}");
+    }
+
+    // --json: one document, the entries short, the total and the cursor in its message
+    let (code, out, err) =
+        sgw_agent(&cli, &[&list[..], &["--limit", "2", "--json"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["items"][1]["id"], 103);
+    assert_eq!(v["items"][1]["user_id"], 7);
+    assert_eq!(v["items"][1]["hours"], 3.0);
+    assert_eq!(v["items"][1]["issue"], Value::Null);
+    assert!(
+        v["message"].as_str().unwrap().ends_with("more: --offset 2"),
+        "{out}"
+    );
+
+    // bad options: refused before Redmine is asked
+    let before = seen_count(&r);
+    for (args, says) in [
+        (
+            vec!["--from", "2026-12-31", "--to", "2026-12-01"],
+            "is after --to",
+        ),
+        (vec!["--from", "next week"], "--from \"next week\""),
+        (vec!["--user", "!*"], "--user \"!*\""),
+        (vec!["--limit", "101"], "--limit is 1 to 100"),
+    ] {
+        let (code, out, err) = sgw_agent(&cli, &[&list[..], &args].concat()).await;
+        assert_ne!(code, 0, "{args:?}: {out}");
+        assert!(err.contains(says), "{args:?}: {err}");
+    }
+    assert_eq!(seen_count(&r), before);
+    assert!(time_writes(&r).is_empty());
+}
+
+/// Every entry is held to the target by its own project and by its issue's: one in another
+/// project, in an excluded subproject, or on an issue in an excluded subproject is left out of
+/// a listing and its total, refused by id, and refused as `--issue`.
+#[tokio::test]
+async fn an_entry_outside_the_target_is_refused_and_left_out() {
+    let r = start_time().await;
+    let cli = cli_for(&r).await;
+    let (code, out, err) =
+        sgw_agent(&cli, &["redmine", "time", "list", "--target", "time-plat"]).await;
+    assert_eq!(code, 0, "{err}");
+    // 112 is in platform-secret; 113 is on platform but on #12, in platform-secret
+    assert!(
+        out.contains("110 2026-12-01") && out.contains("111 2026-12-01"),
+        "{out}"
+    );
+    assert!(!out.contains("112 ") && !out.contains("113 "), "{out}");
+    assert!(
+        out.contains("total 3.00 h in 2 entries on this page"),
+        "{out}"
+    );
+    assert!(audit(&r).contains("item_left_out"));
+
+    for (target, id) in [
+        ("time-ops", "120"),
+        ("time-plat", "112"),
+        ("time-plat", "113"),
+        ("time-plat", "100"),
+    ] {
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &["redmine", "time", "show", "--target", target, "--id", id],
+        )
+        .await;
+        assert_ne!(code, 0, "{target} {id}: {out}");
+        assert!(
+            out.is_empty() && err.contains("not in the target"),
+            "{target} {id}: {err}"
+        );
+    }
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "show", "--target", "time-ops", "--id", "102",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim_end(),
+        "102 2026-12-01 0.50h | Ann (7) | Development | #14 | review, with \"quotes\""
+    );
+
+    // --issue outside the target: refused, whatever Redmine would answer
+    for (target, issue) in [("time-ops", "15"), ("time-plat", "12")] {
+        for cmd in ["list", "summary"] {
+            let (code, _, err) = sgw_agent(
+                &cli,
+                &["redmine", "time", cmd, "--target", target, "--issue", issue],
+            )
+            .await;
+            assert_ne!(code, 0);
+            assert!(
+                err.contains("not an issue in the target"),
+                "{cmd} {issue}: {err}"
+            );
+        }
+    }
+    // the summary leaves them out of every total too
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine",
+            "time",
+            "summary",
+            "--target",
+            "time-plat",
+            "--by",
+            "project",
+            "--csv",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "Project,2026-12,Total time",
+            "PLATFORM,1.00,1.00",
+            "PLATFORM-API,2.00,2.00",
+            "Total time,3.00,3.00",
+            "2 entries, 3.00 h, every page read",
+        ],
+        "{out}"
+    );
+
+    // a target without time_read reads no time; one without time_log logs none
+    let (code, _, err) = sgw_agent(&cli, &["redmine", "time", "list", "--target", "reader"]).await;
+    assert_ne!(code, 0);
+    assert!(err.contains("time_read"), "{err}");
+    let (code, _, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine",
+            "time",
+            "log",
+            "--target",
+            "time-reader",
+            "--hours",
+            "1",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0);
+    assert!(err.contains("time_log"), "{err}");
+    assert!(time_writes(&r).is_empty());
+}
+
+/// Time is logged as the API key's account only: another user is refused before anything is
+/// written, and no `user_id` is ever sent. An entry of another user is not changed.
+#[tokio::test]
+async fn time_is_logged_and_changed_only_as_the_key_s_own_account() {
+    let r = start_time().await;
+    let cli = cli_for(&r).await;
+    let log = [
+        "redmine", "time", "log", "--target", "time-ops", "--issue", "14",
+    ];
+    for (user, says) in [
+        ("7", "only as the API key's own Redmine account (user 1)"),
+        ("ann", "--user \"ann\""),
+    ] {
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[&log[..], &["--hours", "1", "--user", user]].concat(),
+        )
+        .await;
+        assert_ne!(code, 0, "{out}");
+        assert!(err.contains(says), "{user}: {err}");
+    }
+    assert!(time_writes(&r).is_empty(), "{:?}", time_writes(&r));
+
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            &log[..],
+            &[
+                "--hours",
+                "1:30",
+                "--date",
+                "2026-12-03",
+                "--activity",
+                "Design",
+                "--comment",
+                "pairing",
+                "--user",
+                "me",
+            ],
+        ]
+        .concat(),
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.trim_end()
+            .ends_with("\nlogged 1.50 h on issue #14 for 2026-12-03 as time entry #121"),
+        "{out}"
+    );
+    let sent = r.mock.lock().unwrap().time_bodies.clone();
+    assert_eq!(
+        sent,
+        [
+            json!({"time_entry": {"issue_id": 14, "spent_on": "2026-12-03", "hours": 1.5, "activity_id": 8, "comments": "pairing"}})
+        ]
+    );
+    // on the project, today
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "log", "--target", "time-ops", "--hours", "0.25",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("\nlogged 0.25 h on project ops for 20"),
+        "{out}"
+    );
+    assert!(r.mock.lock().unwrap().time_bodies[1]["time_entry"]
+        .get("user_id")
+        .is_none());
+    // not on another project's issue
+    let (code, _, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "log", "--target", "time-ops", "--issue", "15", "--hours", "1",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0);
+    assert!(err.contains("not in the target"), "{err}");
+    assert_eq!(time_writes(&r).len(), 2);
+    let (code, _, err) = sgw_agent(
+        &cli,
+        &[&log[..], &["--project", "ops", "--hours", "1"]].concat(),
+    )
+    .await;
+    assert_ne!(code, 0);
+    assert!(err.contains("give --issue or --project, not both"), "{err}");
+
+    // update: the account's own entry only
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "update", "--target", "time-ops", "--id", "102", "--hours", "2",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0, "{out}");
+    assert!(err.contains("time entry #102 is user 7's"), "{err}");
+    assert_eq!(time_writes(&r).len(), 2);
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine",
+            "time",
+            "update",
+            "--target",
+            "time-ops",
+            "--id",
+            "101",
+            "--hours",
+            "2.5",
+            "--activity",
+            "9",
+            "--comment",
+            "planned",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.trim_end()
+            .ends_with("\ntime entry #101: set hours, activity, comment"),
+        "{out}"
+    );
+    assert_eq!(
+        r.mock.lock().unwrap().time_bodies[2],
+        json!({"time_entry": {"hours": 2.5, "activity_id": 9, "comments": "planned"}})
+    );
+    let (code, _, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "update", "--target", "time-ops", "--id", "101",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0);
+    assert!(err.contains("give at least one of"), "{err}");
+    // another project's entry, though the account's own
+    let (code, _, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "update", "--target", "time-ops", "--id", "120", "--hours", "1",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0);
+    assert!(err.contains("not in the target"), "{err}");
+    assert_eq!(time_writes(&r).len(), 3);
+}
+
+/// `time summary` as Redmine's report: nested criteria, a column per period (the empty ones
+/// too), a total column and a total row; as a text table, CSV and JSON.
+#[tokio::test]
+async fn the_summary_totals_by_criteria_and_period() {
+    let r = start_time().await;
+    let cli = cli_for(&r).await;
+    let base = ["redmine", "time", "summary", "--target", "time-ops"];
+    let (code, out, err) = sgw_agent(&cli, &[&base[..], &["--by", "user,activity"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "User        Activity     2026-11  2026-12  Total time",
+            "Ann                                  3.50        3.50",
+            "            Design                   3.00        3.00",
+            "            Development              0.50        0.50",
+            "Bot                         1.50     3.00        4.50",
+            "            Design                   2.00        2.00",
+            "            Development     1.50     1.00        2.50",
+            "Total time                  1.50     6.50        8.00",
+            "5 entries, 8.00 h, every page read",
+        ],
+        "{out}"
+    );
+
+    // weeks, from a day before the entries: the empty weeks are columns too
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            &base[..],
+            &[
+                "--by",
+                "activity",
+                "--columns",
+                "week",
+                "--from",
+                "2026-11-16",
+                "--csv",
+            ],
+        ]
+        .concat(),
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "Activity,2026-47,2026-48,2026-49,Total time",
+            "Design,,,5.00,5.00",
+            "Development,,,3.00,3.00",
+            "Total time,,,8.00,8.00",
+            "5 entries, 8.00 h, every page read",
+        ],
+        "{out}"
+    );
+
+    // by issue: the issue's tracker, number and subject, and [none] last
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            &base[..],
+            &["--by", "issue,user", "--columns", "year", "--csv"],
+        ]
+        .concat(),
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "Issue,User,2026,Total time",
+            "Bug #14: issue 14,,3.00,3.00",
+            ",Ann,0.50,0.50",
+            ",Bot,2.50,2.50",
+            "[none],,5.00,5.00",
+            ",Ann,3.00,3.00",
+            ",Bot,2.00,2.00",
+            "Total time,,8.00,8.00",
+            "5 entries, 8.00 h, every page read",
+        ],
+        "{out}"
+    );
+
+    // a value with a comma or a quote is quoted
+    r.mock.lock().unwrap().issues.get_mut(&14).unwrap()["subject"] = json!("a, \"b\"");
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[&base[..], &["--by", "issue", "--columns", "year", "--csv"]].concat(),
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("\n\"Bug #14: a, \"\"b\"\"\",3.00,3.00\n"),
+        "{out}"
+    );
+
+    // --json: the rows with their criteria, hours by column, and the totals
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[&base[..], &["--by", "user", "--columns", "day", "--json"]].concat(),
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(
+        items[0]["columns"],
+        json!([
+            "User",
+            "2026-11-30",
+            "2026-12-01",
+            "2026-12-02",
+            "Total time"
+        ])
+    );
+    assert_eq!(items[1]["criteria"], json!({"user": "Ann"}));
+    assert_eq!(
+        items[1]["hours"],
+        json!({"2026-12-01": 0.5, "2026-12-02": 3.0})
+    );
+    assert_eq!(items[1]["total"], json!(3.5));
+    assert_eq!(items[3]["kind"], "total");
+    assert_eq!(items[3]["total"], json!(8.0));
+
+    // the summary reads every page: a Redmine that pages by two gives the same totals
+    r.mock.lock().unwrap().time_page_cap = Some(2);
+    let (code, out, err) = sgw_agent(&cli, &[&base[..], &["--by", "user", "--csv"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("\nTotal time,1.50,6.50,8.00\n"), "{out}");
+
+    // nothing in the range: a line saying so
+    let (code, out, err) = sgw_agent(&cli, &[&base[..], &["--from", "2027-01-01"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "(no results)\n");
+
+    // bad criteria or columns: refused before Redmine is asked
+    let before = seen_count(&r);
+    for (args, says) in [
+        (vec!["--by", "user,user"], "--by names user twice"),
+        (vec!["--by", "author"], "--by \"author\": one or more of"),
+        (vec!["--columns", "quarter"], "--columns \"quarter\""),
+    ] {
+        let (code, _, err) = sgw_agent(&cli, &[&base[..], &args].concat()).await;
+        assert_ne!(code, 0);
+        assert!(err.contains(says), "{args:?}: {err}");
+    }
+    assert_eq!(seen_count(&r), before);
+    // past Redmine's 100 columns: refused, not cut
+    let (code, _, err) = sgw_agent(
+        &cli,
+        &[&base[..], &["--columns", "day", "--from", "2026-01-01"]].concat(),
+    )
+    .await;
+    assert_ne!(code, 0);
+    assert!(err.contains("more than 100 columns"), "{err}");
+}
+
+/// A summary that would take more requests than a call may spend fails, saying so, with no
+/// partial table.
+#[tokio::test]
+async fn a_summary_past_the_budget_fails_loudly() {
+    let r = start_time().await;
+    {
+        let mut m = r.mock.lock().unwrap();
+        for id in 1000..1150u64 {
+            m.time_entries.insert(
+                id,
+                json!({"project_id": 5, "issue_id": null, "user_id": 1, "activity_id": 8,
+                       "hours": 1.0, "spent_on": "2026-10-01", "comments": ""}),
+            );
+        }
+        m.time_page_cap = Some(1);
+    }
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "summary", "--target", "time-ops", "--by", "user",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0, "{out}");
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains("more time entries than the sidecar reads for one call (100 requests")
+            && err.contains("so there is no answer"),
+        "{err}"
+    );
+    // the pages and the issues read with them: the budget, and not one more
+    let walked = r
+        .mock
+        .lock()
+        .unwrap()
+        .seen
+        .iter()
+        .filter(|(_, p, _)| {
+            p.starts_with("/time_entries.json?") || p.starts_with("/issues.json?issue_id=")
+        })
+        .count();
+    assert_eq!(walked, 100);
+    // a listing is one page, and still answers
+    let (code, out, err) =
+        sgw_agent(&cli, &["redmine", "time", "list", "--target", "time-ops"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.trim_end().ends_with("more: --offset 1"), "{out}");
+}
+
+/// `time_read` and `time_log` are permissions of the kind: a project-wide deny takes one off
+/// every target (#849), and a misspelt one is refused when the configuration loads (#851).
+#[tokio::test]
+async fn a_project_wide_deny_reaches_the_time_permissions() {
+    let denied = format!("      deny: [redmine:time_log]\n{TIME_TARGETS}");
+    let r = start_with(SECRET, None, &denied, FAST).await;
+    let cli = cli_for(&r).await;
+    let (code, _, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "log", "--target", "time-ops", "--hours", "1",
+        ],
+    )
+    .await;
+    // hidden from the agent, and refused by the gateway when asked anyway
+    assert_ne!(code, 0);
+    assert!(err.contains("unrecognized subcommand 'log'"), "{err}");
+    let (code, resp) = call(&r, "/x/redmine/time/log", json!({"hours": "1"}), "time-ops").await;
+    assert_eq!(code, 403, "{:?}", resp.error);
+    assert!(resp.error.unwrap().contains("redmine:time_log"));
+    let (code, _, err) =
+        sgw_agent(&cli, &["redmine", "time", "list", "--target", "time-ops"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(time_writes(&r).is_empty());
+
+    let sock = PathBuf::from("/run/sekimore-sidecars/redmine.sock");
+    let e = sekimore_relay::config::parse(
+        Path::new("t.yml"),
+        &config_with(
+            &sock,
+            None,
+            &format!("      deny: [redmine:time_lgo]\n{TIME_TARGETS}"),
+        ),
+    )
+    .unwrap()
+    .resolve()
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e.contains("\"redmine:time_lgo\" is not a permission of"),
+        "{e}"
+    );
+    assert!(e.contains("time_log") && e.contains("time_read"), "{e}");
 }

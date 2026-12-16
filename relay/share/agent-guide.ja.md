@@ -185,6 +185,7 @@ sekimore github project archive / unarchive --board 2 --item-id I   [project:upd
 - 案件はサイドカーを足せます。独自のコマンドを持つほかのサービスで、`sgw-agent <サイドカー> <コマンド> --<引数> …` で使います。使えるものは `sgw-agent --help`、そのコマンドは `sgw-agent <サイドカー> --help` に出ます。各サイドカーのガイドはこのガイドの末尾にあります。
 - 権限は `whoami` の別の行（`sidecar permissions`）に出ます。ターゲットに対して動くサイドカー（Jira、Confluence、Redmine）は、代わりに `sidecar targets` の下に 1 行ずつ、ターゲットごとに許すものを出します。案件だけが決めるもので、リポジトリの行では変わりません。
 - 使えないものは表示されません。`--show-unavailable` を付けると、理由つきで出ます（`[not allowed: needs notes:delete]`、`[not available: …]`）。
+- 一覧を合計するコマンド（Redmine の `time summary`）は、全ページを自分で読みます。1 回の呼び出しで使える量を超えるときは、一部だけの合計を返さず、そう言って失敗します。絞り込み（`--from`/`--to`、`--user`）で狭めて、もう一度実行してください。代わりに `time list` のページを自分で足し合わせないでください。
 - コマンドの定義は、コンテナの起動時に `sgw-agent setup` が保存したものです。サイドカーが追加・変更されたら、ホストで `sgw refresh` を実行するよう人間に頼んでください。
 - サイドカーは 0.3.0 では試験的な機能です。gateway の更新で、サイドカーのコマンド、引数、権限の名前が変わることがあります。更新のあとは、前に動いたものに頼らず `sgw-agent <サイドカー> --help` を読み直してください。
 
