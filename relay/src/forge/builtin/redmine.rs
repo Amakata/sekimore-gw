@@ -742,14 +742,19 @@ fn reads_a_date(call: &Call<'_>) -> bool {
         .any(|f| call.arg_str(f).is_some())
 }
 
-/// A listing's message: the zone its dates were read in, when not UTC; then where to go on,
-/// last, as `more: --offset <n>`.
-fn listing_message(call: &Call<'_>, next: Option<i64>) -> Result<Option<String>, WireError> {
+/// A listing's message: the zone its dates were read in, when not UTC; the notes (#905); then
+/// where to go on, last, as `more: --offset <n>`.
+fn listing_message(
+    call: &Call<'_>,
+    notes: &[String],
+    next: Option<i64>,
+) -> Result<Option<String>, WireError> {
     let mut lines: Vec<String> = Vec::new();
     let z = zone(call)?;
     if !z.is_utc() && reads_a_date(call) {
         lines.push(format!("dates read in {}", z.name()));
     }
+    lines.extend(notes.iter().cloned());
     if let Some(n) = next {
         lines.push(format!("more: --offset {n}"));
     }
@@ -878,6 +883,8 @@ const SORT_UPDATED: &str = "updated_on:desc,id:desc";
 /// `--since`, `--sort`, `--assignee`, `--author` of a listing: Redmine's own filters, each value
 /// checked to a form Redmine reads as a value and not as an operator (`!*`, `|`, `>=`).
 struct Recent {
+    /// `--since`, as an instant: sent as `updated_on` ([`dated`])
+    since: Option<i64>,
     filters: Vec<(&'static str, String)>,
     sort: bool,
 }
@@ -913,10 +920,10 @@ fn valid_user_id(s: &str) -> bool {
 fn recent(call: &Call<'_>, mine: bool) -> Result<Recent, WireError> {
     let bad = |e: String| fail(StatusCode::BAD_REQUEST, e);
     let mut filters = Vec::new();
-    if let Some(w) = call.arg_str("since") {
-        let at = since::parse_in(w, since::now(), &zone(call)?).map_err(bad)?;
-        filters.push(("updated_on", format!(">={}", since::rfc3339(at))));
-    }
+    let since = call
+        .arg_str("since")
+        .map(|w| since::parse_in(w, since::now(), &zone(call)?).map_err(bad))
+        .transpose()?;
     let sort = match call.arg_str("sort") {
         None => false,
         Some("updated") => true,
@@ -953,7 +960,11 @@ fn recent(call: &Call<'_>, mine: bool) -> Result<Recent, WireError> {
         };
         filters.push((field, v));
     }
-    Ok(Recent { filters, sort })
+    Ok(Recent {
+        since,
+        filters,
+        sort,
+    })
 }
 
 /// A value read back from an issue, as `--set` writes it, for a field of [`FIELDS`] or a
@@ -1075,6 +1086,190 @@ fn same(set: &str, now: &Value) -> bool {
     }
 }
 
+/// #905: the day an older Redmine is asked from, when it takes a date filter (`>=2026-12-01`) but
+/// not a date-time: the UTC day of twelve hours before `at`. Whatever zone Redmine reads the day
+/// in (UTC-12 to UTC+14), it starts no later than `at`; the sidecar trims what is earlier.
+fn covering_day(at: i64) -> String {
+    since::ymd(at - 12 * 3_600)
+}
+
+/// A `>=` filter on when an issue changed or was made: a date-time, or (#905) [`covering_day`].
+fn dated(at: i64, by_day: bool) -> String {
+    if by_day {
+        format!(">={}", covering_day(at))
+    } else {
+        format!(">={}", since::rfc3339(at))
+    }
+}
+
+/// #905: what a listing asked Redmine to filter by, held again against each issue it answered.
+/// A Redmine applies a filter it takes to every issue it answers, so one issue that fails it
+/// shows that this Redmine ignored the filter. Not checked: `me` (Redmine's `assigned_to_id=me`
+/// also takes the account's groups), `open` / `closed` where the issue's status does not say
+/// `is_closed`, and `--query`.
+#[derive(Default)]
+struct Checks {
+    /// (the option, the JSON pointer of an id in the issue, that id; `None`: none there)
+    ids: Vec<(&'static str, &'static str, Option<u64>)>,
+    /// `--status closed` (`true`) or `open` (`false`)
+    closed: Option<bool>,
+    /// `--due`: due on or before this day
+    due_by: Option<String>,
+    /// (the option, the field, at or after this instant)
+    after: Vec<(&'static str, &'static str, i64)>,
+}
+
+/// How an issue of a listing stands against [`Checks`].
+#[derive(Debug, PartialEq)]
+enum Fit {
+    Fits,
+    /// It fails this option of [`Checks::after`] only
+    Early(&'static str),
+    /// It fails this option, which Redmine was asked to filter by
+    Fails(&'static str),
+}
+
+impl Checks {
+    fn of(&self, issue: &Value) -> Result<Fit, String> {
+        for (flag, at, want) in &self.ids {
+            if issue.pointer(at).and_then(int) != *want {
+                return Ok(Fit::Fails(flag));
+            }
+        }
+        if let (Some(c), Some(is)) = (self.closed, issue["status"]["is_closed"].as_bool()) {
+            if c != is {
+                return Ok(Fit::Fails("--status"));
+            }
+        }
+        if let Some(by) = &self.due_by {
+            match issue["due_date"].as_str() {
+                Some(due) if since::day(due).is_some() && due <= by.as_str() => {}
+                _ => return Ok(Fit::Fails("--due")),
+            }
+        }
+        let mut fit = Fit::Fits;
+        for (flag, field, from) in &self.after {
+            let at = issue[*field].as_str().and_then(since::instant).ok_or_else(|| {
+                format!("an issue's {field} is not a date-time with its zone, so {flag} cannot be checked")
+            })?;
+            if at < *from && fit == Fit::Fits {
+                fit = Fit::Early(flag);
+            }
+        }
+        Ok(fit)
+    }
+}
+
+/// #905: the options of `checks` as Redmine was sent them: the people of `--assignee`,
+/// `--author` (not `me`) and the ids of `picked`.
+fn checks_of(
+    status: &str,
+    recent: &Recent,
+    picked: &[(&str, String)],
+    due_by: Option<String>,
+    created: Option<i64>,
+) -> Checks {
+    let mut c = Checks {
+        due_by,
+        ..Checks::default()
+    };
+    match status {
+        "open" => c.closed = Some(false),
+        "closed" => c.closed = Some(true),
+        "*" => {}
+        id => c.ids.push(("--status", "/status/id", id.parse().ok())),
+    }
+    for (field, v) in recent.filters.iter().chain(picked) {
+        let (flag, at) = match *field {
+            "assigned_to_id" => ("--assignee", "/assigned_to/id"),
+            "author_id" => ("--author", "/author/id"),
+            "tracker_id" => ("--type", "/tracker/id"),
+            "priority_id" => ("--priority", "/priority/id"),
+            "fixed_version_id" => ("--version", "/fixed_version/id"),
+            "category_id" => ("--label", "/category/id"),
+            "parent_id" => ("--parent", "/parent/id"),
+            _ => continue,
+        };
+        match v.as_str() {
+            "me" => {}
+            "!*" => c.ids.push((flag, at, None)),
+            id => c.ids.push((flag, at, id.parse().ok())),
+        }
+    }
+    if let Some(at) = recent.since {
+        c.after.push(("--since", "updated_on", at));
+    }
+    if let Some(at) = created {
+        c.after.push(("--created-since", "created_on", at));
+    }
+    c
+}
+
+/// #905: the options a listing sent as dates, as `--since and --created-since`.
+fn date_options(recent: &Recent, created: Option<i64>) -> String {
+    [
+        recent.since.map(|_| "--since"),
+        created.map(|_| "--created-since"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" and ")
+}
+
+/// #905: the note of a listing an older Redmine answered by the day.
+fn by_day_note(recent: &Recent, created: Option<i64>, early: usize) -> String {
+    let from: Vec<String> = [("--since", recent.since), ("--created-since", created)]
+        .into_iter()
+        .filter_map(|(o, at)| at.map(|at| format!("{o} {}", since::rfc3339(at))))
+        .collect();
+    let mut note = format!(
+        "this Redmine filters by date only: it was asked by the day, and the sidecar left out issues before {}",
+        from.join(" and ")
+    );
+    if early > 0 {
+        note.push_str(&format!(" ({early} on this page)"));
+    }
+    note
+}
+
+/// #905: a Redmine that refused the dates as a date-time and as a date.
+fn dates_refused(recent: &Recent, created: Option<i64>, e: &WireError) -> WireError {
+    let mut instead = Vec::new();
+    if let Some(at) = recent.since {
+        instead.push(format!(
+            "leave out --since and use --sort updated (newest change first), reading until the first issue changed before {}",
+            since::rfc3339(at)
+        ));
+    }
+    if let Some(at) = created {
+        instead.push(format!(
+            "leave out --created-since and read the default order (newest issue first) until the first issue created before {}",
+            since::rfc3339(at)
+        ));
+    }
+    fail(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        format!(
+            "this Redmine takes {} neither as a date-time nor as a date ({}). Instead, {}",
+            date_options(recent, created),
+            e.message,
+            instead.join("; ")
+        ),
+    )
+}
+
+/// #905: a Redmine that answered issues failing `flag`'s filter: it ignores that filter.
+fn ignored(r: &Redmine_<'_>, flag: &str) -> WireError {
+    fail(
+        StatusCode::BAD_GATEWAY,
+        format!(
+            "{} does not filter by {flag}: it answered issues that do not match it (an older Redmine ignores some filters). Nothing is listed rather than a page that is not what was asked; leave out {flag}, or ask a human to check the Redmine",
+            r.host()
+        ),
+    )
+}
+
 impl Redmine {
     async fn issue_list(&self, r: &mut Redmine_<'_>, search: bool) -> Result<Outcome, WireError> {
         let t = r.call.target()?;
@@ -1168,20 +1363,17 @@ impl Redmine {
             }
             picked.push(("parent_id", p.to_string()));
         }
-        if let Some(d) = f.due {
-            // before that day: on or before the day before, as Redmine's <= takes a date
-            picked.push((
-                "due_date",
-                format!(
-                    "<={}",
-                    since::ymd(d.until(since::now(), &zone(r.call)?) - 86_400)
-                ),
-            ));
+        // before that day: on or before the day before, as Redmine's <= takes a date
+        let due_by = match f.due {
+            Some(d) => Some(since::ymd(d.until(since::now(), &zone(r.call)?) - 86_400)),
+            None => None,
+        };
+        if let Some(by) = &due_by {
+            picked.push(("due_date", format!("<={by}")));
         }
-        if let Some(at) = f.created {
-            picked.push(("created_on", format!(">={}", since::rfc3339(at))));
-        }
-        let query = {
+        let checks = checks_of(&status, &recent, &picked, due_by, f.created);
+        // #905: `by_day`: the dates as an older Redmine takes them, the day only
+        let query = |by_day: bool| {
             let mut q = url::form_urlencoded::Serializer::new(String::new());
             q.append_pair("project_id", &project.id.to_string());
             // without subprojects unless the target takes them: Redmine's listing of a parent
@@ -1196,8 +1388,14 @@ impl Redmine {
                 // answers the plain listing, still within the project
                 q.append_pair("any_searchable", &format!("~{text}"));
             }
+            if let Some(at) = recent.since {
+                q.append_pair("updated_on", &dated(at, by_day));
+            }
             for (k, v) in recent.filters.iter().chain(&picked) {
                 q.append_pair(k, v);
+            }
+            if let Some(at) = f.created {
+                q.append_pair("created_on", &dated(at, by_day));
             }
             q.append_pair(
                 "sort",
@@ -1211,12 +1409,24 @@ impl Redmine {
             q.append_pair("offset", &offset.to_string());
             q.finish()
         };
-        let v = r
-            .get(
-                &format!("/issues.json?{query}"),
-                &format!("the issues of {}", project.identifier),
-            )
-            .await?;
+        let what = format!("the issues of {}", project.identifier);
+        let ask = |by_day: bool| format!("/issues.json?{}", query(by_day));
+        let dates = recent.since.is_some() || f.created.is_some();
+        // #905: an older Redmine refuses a date-time (422, in the account's language): ask again
+        // by the day, and trim the rest here
+        let (v, by_day) = match r.get(&ask(false), &what).await {
+            Ok(v) => (v, false),
+            Err(e) if dates && e.status == StatusCode::UNPROCESSABLE_ENTITY.as_u16() => {
+                match r.get(&ask(true), &what).await {
+                    Ok(v) => (v, true),
+                    Err(e) if e.status == StatusCode::UNPROCESSABLE_ENTITY.as_u16() => {
+                        return Err(dates_refused(&recent, f.created, &e))
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
         let issues = v["issues"].as_array().cloned().unwrap_or_default();
         let next = next_offset(
             offset,
@@ -1225,14 +1435,28 @@ impl Redmine {
             v["total_count"].as_i64(),
         );
         let mut items = Vec::new();
+        let mut early = 0;
         for issue in issues {
+            let fit = checks
+                .of(&issue)
+                .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{}: {e}", r.host())))?;
             let scope = r.scope_of_issue(&issue).await?;
-            items.push(item(scope, listed(&issue)));
+            match fit {
+                Fit::Fits => items.push(item(scope, listed(&issue))),
+                // asked by the day: one changed earlier that day is left out, and counted when
+                // it is in the target (the target's leaving out is not counted)
+                Fit::Early(_) if by_day => early += usize::from(r.admit(&scope, "").is_ok()),
+                Fit::Early(flag) | Fit::Fails(flag) => return Err(ignored(r, flag)),
+            }
+        }
+        let mut notes = Vec::new();
+        if by_day {
+            notes.push(by_day_note(&recent, f.created, early));
         }
         // no count, only where to go on: Redmine's total_count counts what the target leaves out
         Ok(Outcome {
             items,
-            message: listing_message(r.call, next)?,
+            message: listing_message(r.call, &notes, next)?,
             ..Outcome::default()
         })
     }
@@ -1745,7 +1969,7 @@ impl Builtin for Redmine {
              - `sgw-agent {name} issue create --target <t> --subject <text> [--description <text>] [--tracker <id>] [--priority <id>] [--project <id>]` creates an issue (create)\n\n\
              `--since <when>`: changed at or after it: a date, its midnight in the zone in use (`2026-12-01`), a date-time with its zone (`2026-12-01T09:00+09:00`), or a span back from now (`12h`, `3d`, `2w`). `--sort updated`: newest change first, then the highest id; a change made while paging can move an issue to another page. `<who>` is `me`, `none` (`--assignee` only), or a Redmine user id, as an item's `assignee_id` / `author_id` shows it; `--updated-by` is refused (Redmine's API has no filter for it).\n\n\
              `<filters>`, any of: `--status open|closed|all|<name>` (default open), `--type <tracker>`, `--priority <name>`, `--version <target version>`, `--label <issue category>`, `--parent <issue number>` (its children), `--due overdue` (due before today) or `--due before:<date>` (before that day), `--created-since <when>`, `--tz <zone>` (`Asia/Tokyo`, `+09:00`: the zone dates are read in; default the sidecar's, else UTC; a reply read in another zone says so). Names are Redmine's, as it writes them (another case is taken when it names only one), or the id `meta` prints; a tracker, version or category is the listed project's own. Each item is short: `id`, `subject`, `type`, `status`, `priority`, `assignee` and `assignee_id`, `author` and `author_id`, `due`, `updated`, and `line`, all of it on one line; `issue show` has the rest. Redmine's listing does not say who made the last change.\n\n\
-             `--project` is a Redmine project identifier inside the target; without it, the target's own project. A listing gives no total. A page that ends with `more: --offset <n>` has more: ask again with that `--offset` (or `--next`, the same) and the same options. Without it, the listing is complete; a page can be empty and still have more (its issues were outside the target). An issue outside the target is refused (403) or left out; that is the configuration, not a fault to work around.\n"
+             `--project` is a Redmine project identifier inside the target; without it, the target's own project. A listing gives no total. A page that ends with `more: --offset <n>` has more: ask again with that `--offset` (or `--next`, the same) and the same options. Without it, the listing is complete; a page can be empty and still have more (its issues were outside the target, or before `--since` on an older Redmine that filters by date only: a line says so). A Redmine that ignores a filter (an issue it answers does not match) is refused rather than believed: leave that option out. An issue outside the target is refused (403) or left out; that is the configuration, not a fault to work around.\n"
         )
     }
 
@@ -2111,6 +2335,152 @@ mod tests {
         assert_eq!(changed_from(&issue, 2), Some(3));
         assert_eq!(changed_from(&issue, 5), None);
         assert_eq!(changed_from(&json!({}), 2), None);
+    }
+
+    /// #905: each filter sent is held against the issue's own fields; `me`, and `open` where the
+    /// status does not say `is_closed`, are not; a time that cannot be read is an error.
+    #[test]
+    fn an_issue_is_held_to_the_filters_sent() {
+        let recent = |since: Option<i64>, filters: Vec<(&'static str, &str)>| Recent {
+            since,
+            filters: filters
+                .into_iter()
+                .map(|(k, v)| (k, v.to_string()))
+                .collect(),
+            sort: false,
+        };
+        let issue = json!({"id": 5, "status": {"id": 2, "name": "In Progress"},
+            "assigned_to": {"id": 7}, "author": {"id": 1}, "tracker": {"id": 2},
+            "parent": {"id": 14}, "due_date": "2026-11-30", "updated_on": "2026-12-01T10:00:00Z",
+            "created_on": "2026-11-20T00:00:00.000+09:00"});
+        let at = since::parse("2026-12-01", 2_000_000_000).unwrap();
+        let fits = |c: Checks| c.of(&issue).unwrap();
+        let none = recent(None, vec![]);
+        // me: also the account's groups in Redmine, so not checked
+        assert_eq!(
+            fits(checks_of(
+                "open",
+                &recent(None, vec![("assigned_to_id", "me"), ("author_id", "me")]),
+                &[],
+                None,
+                None
+            )),
+            Fit::Fits
+        );
+        assert_eq!(
+            fits(checks_of(
+                "open",
+                &recent(None, vec![("assigned_to_id", "!*")]),
+                &[],
+                None,
+                None
+            )),
+            Fit::Fails("--assignee")
+        );
+        assert_eq!(
+            fits(checks_of(
+                "open",
+                &recent(None, vec![("author_id", "7")]),
+                &[],
+                None,
+                None
+            )),
+            Fit::Fails("--author")
+        );
+        assert_eq!(
+            fits(checks_of(
+                "2",
+                &none,
+                &[("parent_id", "14".into()), ("tracker_id", "2".into())],
+                None,
+                None
+            )),
+            Fit::Fits
+        );
+        assert_eq!(
+            fits(checks_of("3", &none, &[], None, None)),
+            Fit::Fails("--status")
+        );
+        assert_eq!(
+            fits(checks_of(
+                "*",
+                &none,
+                &[("parent_id", "15".into())],
+                None,
+                None
+            )),
+            Fit::Fails("--parent")
+        );
+        // without is_closed, open and closed are not checked; with it, they are
+        assert_eq!(fits(checks_of("closed", &none, &[], None, None)), Fit::Fits);
+        let mut closed = issue.clone();
+        closed["status"]["is_closed"] = json!(true);
+        assert_eq!(
+            checks_of("open", &none, &[], None, None)
+                .of(&closed)
+                .unwrap(),
+            Fit::Fails("--status")
+        );
+        assert_eq!(
+            checks_of("closed", &none, &[], None, None)
+                .of(&closed)
+                .unwrap(),
+            Fit::Fits
+        );
+        // due: on or before the day; none is not
+        assert_eq!(
+            fits(checks_of("*", &none, &[], Some("2026-11-30".into()), None)),
+            Fit::Fits
+        );
+        assert_eq!(
+            fits(checks_of("*", &none, &[], Some("2026-11-29".into()), None)),
+            Fit::Fails("--due")
+        );
+        let mut undue = issue.clone();
+        undue["due_date"] = Value::Null;
+        assert_eq!(
+            checks_of("*", &none, &[], Some("2026-11-30".into()), None)
+                .of(&undue)
+                .unwrap(),
+            Fit::Fails("--due")
+        );
+        // times as instants, in any zone and with a fraction; an earlier one is early
+        assert_eq!(
+            fits(checks_of(
+                "*",
+                &recent(Some(at), vec![]),
+                &[],
+                None,
+                Some(at - 86_400 * 11 - 9 * 3_600)
+            )),
+            Fit::Fits
+        );
+        assert_eq!(
+            fits(checks_of(
+                "*",
+                &none,
+                &[],
+                None,
+                Some(at - 86_400 * 11 - 9 * 3_600 + 1)
+            )),
+            Fit::Early("--created-since")
+        );
+        // a filter that fails wins over an early time
+        assert_eq!(
+            fits(checks_of(
+                "3",
+                &recent(Some(at + 86_400), vec![]),
+                &[],
+                None,
+                None
+            )),
+            Fit::Fails("--status")
+        );
+        let mut odd = issue.clone();
+        odd["updated_on"] = json!("2026/12/01 10:00:00 +0900");
+        assert!(checks_of("*", &recent(Some(at), vec![]), &[], None, None)
+            .of(&odd)
+            .is_err());
     }
 
     /// #675: more is judged from Redmine's count and what it answered, at the edges of the count.

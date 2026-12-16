@@ -219,6 +219,17 @@ Short (#676): `id`, `subject`, `type`, `status`, `priority`, `assignee` and `ass
   refuses one outside the target before anything is done.
 - A listing asks Redmine with `subproject_id=!*` unless the target has `subprojects: true`; the
   gateway still drops each issue outside the target. No total is passed on: a page with more behind it says `more: --offset <n>`, judged from what Redmine answered before anything was dropped, so a page can be empty and still have more. `--query` may not hold `|` (Redmine splits a value there).
+- Each issue a listing gets is held to the filters it sent (#905): `--status` (a status's id; `open` and
+  `closed` only where the issue's status says `is_closed`), `--type`, `--priority`, `--version`,
+  `--label`, `--parent`, `--assignee` and `--author` (not `me`: Redmine's `me` takes the account's
+  groups too), `--due`, `--since` and `--created-since`. One issue that does not match means this
+  Redmine ignores that filter (an older one ignores `parent_id`): the listing is refused, naming the
+  option, rather than answered unfiltered. `--query` cannot be checked.
+- An older Redmine refuses `updated_on` / `created_on` as a date-time (422). The listing then asks
+  again by the day (the UTC day of 12 hours before the time, which starts no later in any zone),
+  leaves out the issues before the time, and says so in a line before `more:`, with how many of this
+  page's issues in the target it left out. Paging still follows what Redmine answered. A Redmine that
+  refuses the date as well is refused with its words and `--sort updated` as what to use instead.
 - A write reads the issue again and holds it to the target itself just before it writes.
 - `transitions` and `fields` are checked by the sidecar (the gateway sends the target's settings).
 - A status or field Redmine silently drops is read back and said, not reported as done. An update

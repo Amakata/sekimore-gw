@@ -129,6 +129,15 @@ struct Mock {
     /// #718: a Redmine behind a rate limit: every request is answered 429 with this
     /// `Retry-After`
     limited: Option<&'static str>,
+    /// #905: an older Redmine whose `updated_on` / `created_on` filter takes a date only and
+    /// answers a date-time with 422
+    dates_by_day: bool,
+    /// #905: a Redmine whose `updated_on` / `created_on` filter takes no form at all
+    no_date_filter: bool,
+    /// #905: the 422's words in Japanese, as Redmine answers in the account's language
+    ja: bool,
+    /// #905: an older Redmine that ignores `parent_id`
+    ignores_parent: bool,
 }
 
 /// #676: two trackers whose names differ only in case, as an instance may have
@@ -425,6 +434,23 @@ impl Mock {
                 None => (404, Value::Null),
             },
             ("GET", ["issues.json"]) => {
+                // #905: an older Redmine refuses a filter value as it validates a query: 422,
+                // `{"errors": ["<the field's label> <activerecord's invalid>"]}`, in the account's
+                // language (shape and words as remembered; on the real-site check list)
+                for (k, en, ja) in [
+                    ("updated_on", "Updated", "更新日"),
+                    ("created_on", "Created", "作成日"),
+                ] {
+                    let Some(v) = q.get(k) else { continue };
+                    if self.no_date_filter || (self.dates_by_day && v.contains('T')) {
+                        let said = if self.ja {
+                            format!("{ja} は不正な値です")
+                        } else {
+                            format!("{en} is invalid")
+                        };
+                        return (422, json!({ "errors": [said] }));
+                    }
+                }
                 let root = q
                     .get("project_id")
                     .and_then(|p| self.project_ref(p))
@@ -468,6 +494,7 @@ impl Mock {
                         .iter()
                         .all(|k| match q.get(*k) {
                             None => true,
+                            Some(_) if *k == "parent_id" && self.ignores_parent => true,
                             Some(v) => {
                                 let want: u64 = v.parse().unwrap_or_else(|_| {
                                     panic!("{k}={v}: not an id the mock knows")
@@ -2863,4 +2890,216 @@ async fn shared_versions_are_those_the_target_sees() {
         let q = listing_queries(&r).pop().unwrap();
         assert!(q.contains(&format!("fixed_version_id={id}")), "{q}");
     }
+}
+
+/// #905: an older Redmine refuses `updated_on=>=<date-time>` (422, in the account's language): the
+/// sidecar asks again by the day that covers the time, leaves out what is earlier, and says so.
+/// Paging still follows what Redmine answered.
+#[tokio::test]
+async fn an_older_redmine_is_asked_by_the_day_and_the_rest_trimmed() {
+    for ja in [false, true] {
+        let r = start().await;
+        {
+            let mut m = r.mock.lock().unwrap();
+            m.dates_by_day = true;
+            m.ja = ja;
+            // on the day before, in the target (11) and in the excluded subtree (12)
+            m.issues.get_mut(&11).unwrap()["updated_on"] = json!("2026-11-30T22:00:00Z");
+            m.issues.get_mut(&12).unwrap()["updated_on"] = json!("2026-11-30T20:00:00Z");
+        }
+        let cli = cli_for(&r).await;
+        let list = ["redmine", "issue", "list", "--target", "platform"];
+        let (code, out, err) =
+            sgw_agent(&cli, &[&list[..], &["--since", "2026-12-01"]].concat()).await;
+        assert_eq!(code, 0, "{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[0].starts_with("#10 "), "{out}");
+        // the excluded 12 is not counted
+        assert_eq!(
+            lines[1..],
+            ["this Redmine filters by date only: it was asked by the day, and the sidecar left out issues before --since 2026-12-01T00:00:00Z (1 on this page)"],
+            "{out}"
+        );
+        let q = listing_queries(&r);
+        assert_eq!(q.len(), 2, "{q:?}");
+        assert!(
+            q[0].contains("updated_on=%3E%3D2026-12-01T00%3A00%3A00Z&"),
+            "{q:?}"
+        );
+        // the UTC day of 12 hours before: no later than the time in any zone Redmine reads it in
+        assert!(q[1].contains("updated_on=%3E%3D2026-11-30&"), "{q:?}");
+
+        // read in Tokyo, the time is 15:00 the day before: 11 is after it
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[&list[..], &["--since", "2026-12-01", "--tz", "Asia/Tokyo"]].concat(),
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(
+            lines[0].starts_with("#11 ") && lines[1].starts_with("#10 "),
+            "{out}"
+        );
+        assert_eq!(
+            lines[2..],
+            [
+                "dates read in Asia/Tokyo",
+                "this Redmine filters by date only: it was asked by the day, and the sidecar left out issues before --since 2026-11-30T15:00:00Z"
+            ],
+            "{out}"
+        );
+        assert!(listing_queries(&r)[3].contains("updated_on=%3E%3D2026-11-30&"));
+
+        // --created-since too, paged: asked from 2026-11-25, Redmine answers 202 then 201 (the
+        // 25th, 00:00), which is left out; more is judged from what Redmine answered
+        add_ops_issues(&r);
+        let created = [
+            "redmine",
+            "issue",
+            "list",
+            "--target",
+            "ops",
+            "--status",
+            "all",
+            "--created-since",
+            "2026-11-25T12:00Z",
+            "--limit",
+            "1",
+        ];
+        let (code, out, err) = sgw_agent(&cli, &created).await;
+        assert_eq!(code, 0, "{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[0].starts_with("#202 "), "{out}");
+        assert_eq!(
+            lines[1..],
+            [
+                "this Redmine filters by date only: it was asked by the day, and the sidecar left out issues before --created-since 2026-11-25T12:00:00Z",
+                "more: --offset 1"
+            ],
+            "{out}"
+        );
+        assert!(listing_queries(&r)
+            .last()
+            .unwrap()
+            .contains("created_on=%3E%3D2026-11-25&"));
+        let (code, out, err) = sgw_agent(&cli, &[&created[..], &["--offset", "1"]].concat()).await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            [
+                "(no results)",
+                "this Redmine filters by date only: it was asked by the day, and the sidecar left out issues before --created-since 2026-11-25T12:00:00Z (1 on this page)"
+            ],
+            "{out}"
+        );
+    }
+}
+
+/// #905: a Redmine that takes neither a date-time nor a date: the listing is refused with
+/// Redmine's words and what to do instead.
+#[tokio::test]
+async fn a_redmine_without_a_date_filter_names_sort_updated() {
+    let r = start().await;
+    r.mock.lock().unwrap().no_date_filter = true;
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "issue", "list", "--target", "ops", "--since", "2w",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0, "{out}");
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains("takes --since neither as a date-time nor as a date")
+            && err.contains("Updated is invalid")
+            && err.contains("--sort updated"),
+        "{err}"
+    );
+    assert_eq!(listing_queries(&r).len(), 2);
+    // without dates, nothing is asked again
+    let (code, _, err) = sgw_agent(&cli, &["redmine", "issue", "list", "--target", "ops"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(listing_queries(&r).len(), 3);
+}
+
+/// #905: a Redmine that ignores `parent_id` answers the parent itself and unrelated issues. The
+/// listing is refused, whether none or only some of a page fail it, rather than read as the
+/// children.
+#[tokio::test]
+async fn a_redmine_that_ignores_a_filter_is_refused_not_believed() {
+    let r = start().await;
+    add_ops_issues(&r);
+    r.mock.lock().unwrap().ignores_parent = true;
+    let cli = cli_for(&r).await;
+    let list = [
+        "redmine", "issue", "list", "--target", "ops", "--parent", "14",
+    ];
+    // a mix: 201 and 200 are 14's children; 14 itself is not
+    let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--status", "all"]].concat()).await;
+    assert_ne!(code, 0, "{out}");
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains("does not filter by --parent") && err.contains("Nothing is listed"),
+        "{err}"
+    );
+    // only children on the page: nothing to refuse
+    let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--limit", "2"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("#201 ") && out.contains("\n#200 "), "{out}");
+    // none of them: refused too
+    let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--offset", "2"]].concat()).await;
+    assert_ne!(code, 0, "{out}");
+    assert!(err.contains("does not filter by --parent"), "{err}");
+}
+
+/// #905: a Redmine that takes every filter: one request a listing, nothing left out, no note.
+#[tokio::test]
+async fn a_redmine_that_takes_the_filters_is_asked_once() {
+    let r = start().await;
+    add_ops_issues(&r);
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine",
+            "issue",
+            "list",
+            "--target",
+            "ops",
+            "--status",
+            "all",
+            "--parent",
+            "14",
+            "--since",
+            "2026-11-01",
+            "--created-since",
+            "2026-11-20",
+            "--type",
+            "Feature",
+            "--assignee",
+            "7",
+            "--author",
+            "1",
+            "--due",
+            "before:2027-01-02",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(
+        lines[0].starts_with("#201 ") && lines[1].starts_with("#200 "),
+        "{out}"
+    );
+    let q = listing_queries(&r);
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert!(
+        q[0].contains("updated_on=%3E%3D2026-11-01T00%3A00%3A00Z&")
+            && q[0].contains("created_on=%3E%3D2026-11-20T00%3A00%3A00Z&"),
+        "{q:?}"
+    );
 }
