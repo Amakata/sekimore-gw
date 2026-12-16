@@ -157,7 +157,12 @@ struct Mock {
     /// when an entry is added on top
     time_unstable: bool,
     /// #903 (L4): a PUT of a time entry that also moves it to another issue
-    time_moves_on_put: bool,
+    time_moves_on_put: Option<&'static str>,
+    /// #903: a Redmine that refuses `id` as a time entry sort key (422)
+    sort_rejects_id: bool,
+    /// #903: a Redmine that takes `id` as a sort key and ignores it: within a day, its own order
+    /// (the lowest id first here)
+    sort_ignores_id: bool,
 }
 
 /// #903: the time entry activities, as `/enumerations/time_entry_activities.json` lists them
@@ -171,7 +176,10 @@ const ACTIVITIES: &[(u64, &str, bool)] = &[
 
 /// #903 (M2): ops's (5) own activity standing in for the site's Design (8): (id, name, parent,
 /// project). Shape as remembered: `project.time_entry_activities: [{id, name, parent_id?}]`
-const PROJECT_ACTIVITIES: &[(u64, &str, u64, u64)] = &[(11, "Design", 8, 5)];
+/// 12 is ops's own Development as Redmine may list it: `{id, name}` with no `parent_id`, matched
+/// to the site's by its name
+const PROJECT_ACTIVITIES: &[(u64, &str, Option<u64>, u64)] =
+    &[(11, "Design", Some(8), 5), (12, "Development", None, 5)];
 
 /// #903: the users time is spent by: 1 is the API key's account
 fn user_name(id: u64) -> String {
@@ -472,11 +480,15 @@ impl Mock {
                     .and_then(|p| self.project_ref(p))
                     .expect("time entries are listed by project");
                 let all = q.get("subproject_id").map(String::as_str) == Some("*");
-                assert_eq!(
-                    q.get("sort").map(String::as_str),
-                    Some("spent_on:desc,id:desc"),
-                    "the order time entries are paged in"
+                let sort = q.get("sort").map(String::as_str);
+                assert!(
+                    matches!(sort, Some("spent_on:desc,id:desc" | "spent_on:desc")),
+                    "the order time entries are paged in: {sort:?}"
                 );
+                if self.sort_rejects_id && sort.is_some_and(|s| s.contains("id")) {
+                    return (422, json!({"errors": ["Sort is invalid"]}));
+                }
+                let by_day_only = self.sort_ignores_id || sort == Some("spent_on:desc");
                 let eq = |k: &str, v: &Value| {
                     q.get(k)
                         .is_none_or(|w| w.parse::<u64>().ok() == v.as_u64() && v.as_u64().is_some())
@@ -504,7 +516,12 @@ impl Mock {
                             .unwrap()
                             .to_string()
                     };
-                    (on(b), b).cmp(&(on(a), a))
+                    if by_day_only {
+                        // the day alone: within it, this Redmine's own order
+                        on(b).cmp(&on(a)).then(a.cmp(b))
+                    } else {
+                        (on(b), b).cmp(&(on(a), a))
+                    }
                 });
                 let n = ids.len();
                 let limit: usize = q.get("limit").map_or(25, |l| l.parse().unwrap());
@@ -564,8 +581,11 @@ impl Mock {
                 for (k, v) in body["time_entry"].as_object().unwrap() {
                     e[k.as_str()] = v.clone();
                 }
-                if self.time_moves_on_put {
-                    e["issue_id"] = json!(10);
+                match self.time_moves_on_put {
+                    Some("issue") => e["issue_id"] = json!(10),
+                    Some("user") => e["user_id"] = json!(7),
+                    Some("project") => e["project_id"] = json!(2),
+                    _ => {}
                 }
                 (204, Value::Null)
             }
@@ -641,7 +661,10 @@ impl Mock {
                             p["time_entry_activities"] = json!(PROJECT_ACTIVITIES
                                 .iter()
                                 .filter(|(.., pr)| *pr == id)
-                                .map(|(i, n, parent, _)| json!({"id": i, "name": n, "parent_id": parent}))
+                                .map(|(i, n, parent, _)| match parent {
+                                    Some(p) => json!({"id": i, "name": n, "parent_id": p}),
+                                    None => json!({"id": i, "name": n}),
+                                })
                                 .collect::<Vec<_>>());
                         }
                         (200, json!({"project": p}))
@@ -3544,6 +3567,7 @@ const TIME_TARGETS: &str = r#"
         time-ops: { project: ops, allow: [read, time_read, time_log] }
         time-plat: { project: platform, subprojects: true, exclude: [platform-secret], allow: [time_read, time_log] }
         time-reader: { project: ops, allow: [time_read] }
+        time-denied: { project: ops, allow: [read, time_read], deny: [read] }
         reader: { project: ops, allow: [read] }
 "#;
 
@@ -4267,6 +4291,25 @@ async fn issue_criteria_need_the_target_s_read() {
     assert_eq!(code, 0, "{err}");
     assert!(out.starts_with("User,Activity,Project,"), "{out}");
     assert!(out.ends_with("Total time,,,1.50,6.50,8.00\n"), "{out}");
+    // the target's own deny: read is allowed and taken back
+    let (code, _, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine",
+            "time",
+            "summary",
+            "--target",
+            "time-denied",
+            "--by",
+            "issue",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("the target time-denied does not grant read"),
+        "{err}"
+    );
     // a target that grants read takes them
     let (code, _, err) = sgw_agent(
         &cli,
@@ -4304,7 +4347,7 @@ async fn issue_criteria_need_the_target_s_read() {
 }
 
 /// #903 (H1): a call that does not say what the target grants (a gateway before `grants`, or a
-/// plugin's) is taken as not granting read.
+/// call that makes a rule) is taken as not granting read.
 #[tokio::test]
 async fn a_call_without_grants_takes_no_read() {
     let r = start_time().await;
@@ -4385,26 +4428,173 @@ async fn time_activities_on_a_target_without_read() {
 /// to a human, and audited.
 #[tokio::test]
 async fn an_entry_moved_by_the_update_is_said() {
+    for (moved, id) in [("issue", "100"), ("user", "101"), ("project", "104")] {
+        let r = start_time().await;
+        r.mock.lock().unwrap().time_moves_on_put = Some(moved);
+        let cli = cli_for(&r).await;
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "redmine", "time", "update", "--target", "time-ops", "--id", id, "--hours", "2",
+            ],
+        )
+        .await;
+        assert_ne!(code, 0, "{moved}: {out}");
+        assert!(
+            err.contains(&format!("time entry #{id}: the change was written"))
+                && err.contains(&format!("another {moved}"))
+                && err.contains("tell a human"),
+            "{moved}: {err}"
+        );
+        assert!(
+            audit(&r).contains(&format!(
+                "time entry #{id}: its {moved} changed while time update wrote it"
+            )),
+            "{moved}: {}",
+            audit(&r)
+        );
+    }
+}
+
+/// #903 (M2): a project's own activity that Redmine lists without `parent_id` counts in the site
+/// activity of the same name, in one row.
+#[tokio::test]
+async fn a_project_activity_without_its_parent_counts_by_name() {
     let r = start_time().await;
-    r.mock.lock().unwrap().time_moves_on_put = true;
+    r.mock.lock().unwrap().time_entries.insert(
+        130,
+        json!({"project_id": 5, "issue_id": null, "user_id": 1, "activity_id": 12,
+               "hours": 1.0, "spent_on": "2026-12-02", "comments": ""}),
+    );
     let cli = cli_for(&r).await;
     let (code, out, err) = sgw_agent(
         &cli,
         &[
-            "redmine", "time", "update", "--target", "time-ops", "--id", "100", "--hours", "2",
+            "redmine",
+            "time",
+            "summary",
+            "--target",
+            "time-ops",
+            "--by",
+            "activity",
+            "--columns",
+            "year",
+            "--csv",
         ],
     )
     .await;
-    assert_ne!(code, 0, "{out}");
-    assert!(
-        err.contains("time entry #100: the change was written")
-            && err.contains("another issue")
-            && err.contains("tell a human"),
-        "{err}"
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "Activity,2026,Total time\nDesign,5.00,5.00\nDevelopment,4.00,4.00\nTotal time,9.00,9.00\n"
+    );
+}
+
+/// #903: a Redmine that refuses `id` as a sort key is asked again by the day alone, once, and
+/// the audit says so; the pages after it are asked that way from the start. One that takes the
+/// key and ignores it pages in its own order within a day.
+#[tokio::test]
+async fn the_sort_falls_back_to_the_day_alone() {
+    let r = start_time().await;
+    {
+        let mut m = r.mock.lock().unwrap();
+        m.sort_rejects_id = true;
+        m.time_page_cap = Some(2);
+    }
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "summary", "--target", "time-ops", "--by", "user", "--csv",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.ends_with("\nTotal time,1.50,6.50,8.00\n"), "{out}");
+    let sorts: Vec<String> = r
+        .mock
+        .lock()
+        .unwrap()
+        .seen
+        .iter()
+        .filter(|(_, p, _)| p.starts_with("/time_entries.json?"))
+        .map(|(_, p, _)| {
+            p.split("sort=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    // refused once, then by the day for every page: 5 entries, 2 a page
+    assert_eq!(
+        sorts,
+        [
+            "spent_on%3Adesc%2Cid%3Adesc",
+            "spent_on%3Adesc",
+            "spent_on%3Adesc",
+            "spent_on%3Adesc"
+        ]
     );
     assert!(
-        audit(&r).contains("time entry #100: its issue changed while time update wrote it"),
+        audit(&r).contains(
+            "sort=spent_on:desc,id:desc was refused (422); asked again with sort=spent_on:desc"
+        ),
         "{}",
         audit(&r)
     );
+
+    let r = start_time().await;
+    r.mock.lock().unwrap().sort_ignores_id = true;
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "time", "list", "--target", "time-ops", "--limit", "2",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("103 2026-12-02") && out.contains("\n104 2026-12-02"),
+        "{out}"
+    );
+    assert!(!audit(&r).contains("asked again with sort"));
+}
+
+/// #903: `--csv` with no entries is the header alone, never `(no results)`: a table to read.
+#[tokio::test]
+async fn an_empty_csv_summary_is_its_header() {
+    let r = start_time().await;
+    let cli = cli_for(&r).await;
+    let base = [
+        "redmine", "time", "summary", "--target", "time-ops", "--csv",
+    ];
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[&base[..], &["--by", "user", "--from", "2027-01-01"]].concat(),
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "User,Total time\n");
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            &base[..],
+            &[
+                "--by",
+                "user,activity",
+                "--from",
+                "2027-01-01",
+                "--to",
+                "2027-02-10",
+            ],
+        ]
+        .concat(),
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "User,Activity,2027-1,2027-2,Total time\n");
 }

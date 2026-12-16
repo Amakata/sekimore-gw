@@ -59,10 +59,17 @@ const CRITERIA: &[(&str, &str)] = &[
 const NONE: &str = "[none]";
 /// The label of the total row and column, as Redmine's
 const TOTAL: &str = "Total time";
-/// The order the entries are paged in
+/// The order the entries are paged in: the latest day first, then the newest id, one order from
+/// page to page
 const SORT: &str = "spent_on:desc,id:desc";
-/// #903 (H1): the criteria read from the entry's issue, shown only on a target that grants
-/// `read` (the issues' own permission)
+/// [`SORT`] for a Redmine that refuses `id` as a sort key: its own order within a day
+const SORT_BY_DAY: &str = "spent_on:desc";
+/// #903 (H1): the criteria `time_read` alone may group by: what the entry itself says. Every
+/// other one is read from the entry's issue and needs `read` too
+const TIME_READ_CRITERIA: &[&str] = &["user", "activity", "project"];
+/// The criteria read from the entry's issue, shown only on a target that grants `read`: what
+/// the gate does not list, named so a test holds the two lists to [`CRITERIA`]
+#[cfg(test)]
 const ISSUE_CRITERIA: &[&str] = &["issue", "version", "tracker", "category", "status"];
 
 /// What one call may still spend: every request the call makes counts (the entries' pages, the
@@ -295,7 +302,7 @@ fn criteria(call: &Call<'_>) -> Result<Vec<&'static str>, WireError> {
         out.push(name);
     }
     // what an issue is, is read's to show: the target says what it grants in effect
-    if let Some(c) = out.iter().find(|c| ISSUE_CRITERIA.contains(c)) {
+    if let Some(c) = out.iter().find(|c| !TIME_READ_CRITERIA.contains(c)) {
         let t = call.target()?;
         if !t.grants(super::READ) {
             return Err(fail(
@@ -405,8 +412,9 @@ async fn activity(r: &mut Redmine_<'_>, wanted: &str) -> Result<(u64, String), W
     Ok((id, name))
 }
 
-/// #903 (L3): `time activities`: the activities `--activity` takes, one a line, for a target
-/// that has `time_read` or `time_log` without `read` (`meta --kind activity` is read's).
+/// #903 (L3): `time activities`: the site's activities (`/enumerations/time_entry_activities.json`,
+/// not a project's own) `--activity` takes, one a line, for a target that has `time_read`
+/// without `read` (`meta --kind activity` is read's).
 pub(super) async fn activities_cmd(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
     let project = r.named_project().await?;
     let scope = r.scope_of_project(project.id).await?;
@@ -518,7 +526,14 @@ async fn place(
     r: &mut Redmine_<'_>,
     e: &Value,
     issues: &HashMap<u64, Option<Value>>,
+    walk: Option<(&Walk, usize)>,
 ) -> Result<(ItemScope, bool), WireError> {
+    // the projects above each place are read too: within the walk's budget, checked before
+    let check = |r: &Redmine_<'_>| match walk {
+        Some((w, read)) => w.take(r, read),
+        None => Ok(()),
+    };
+    check(r)?;
     let own = match int(&e["project"]["id"]) {
         Some(p) => r.scope_of_project(p).await?,
         None => ItemScope::default(),
@@ -529,6 +544,7 @@ async fn place(
     let Some(issue) = int(&e["issue"]["id"]) else {
         return Ok((own, true));
     };
+    check(r)?;
     let scope = match issues.get(&issue) {
         Some(Some(i)) => r.scope_of_issue(i).await?,
         _ => ItemScope::default(),
@@ -599,6 +615,8 @@ fn matches(
 /// The listing's query, and the user and activity ids it was narrowed to.
 struct Query {
     pairs: Vec<(String, String)>,
+    /// [`SORT`], or [`SORT_BY_DAY`] once Redmine refused it
+    sort: &'static str,
     user: Option<u64>,
     activity: Option<(u64, String)>,
 }
@@ -640,9 +658,21 @@ async fn query(r: &mut Redmine_<'_>, f: &TimeFilters, project: u64) -> Result<Qu
     }
     Ok(Query {
         pairs,
+        sort: SORT,
         user,
         activity,
     })
+}
+
+/// Whether a listing's refusal may be its sort's: Redmine's 4xx or 5xx on the request
+/// ([`Redmine_::refusal`]: 422 as it is, any other but 401, 403 and 404 as 502), not the API key,
+/// the account's reach, a redirect or the pace.
+fn sort_refused(e: &WireError) -> bool {
+    match e.status {
+        422 => true,
+        502 => !e.message.contains("refused the API key") && !e.message.contains("has moved"),
+        _ => false,
+    }
 }
 
 fn page_path(q: &Query, limit: i64, offset: i64) -> String {
@@ -650,8 +680,7 @@ fn page_path(q: &Query, limit: i64, offset: i64) -> String {
     for (k, v) in &q.pairs {
         s.append_pair(k, v);
     }
-    // the latest day first, as Redmine lists them, then the newest id: one order from page to page
-    s.append_pair("sort", SORT);
+    s.append_pair("sort", q.sort);
     s.append_pair("limit", &limit.to_string());
     s.append_pair("offset", &offset.to_string());
     format!("/time_entries.json?{}", s.finish())
@@ -718,7 +747,7 @@ struct Page {
 
 async fn read_page(
     r: &mut Redmine_<'_>,
-    q: &Query,
+    q: &mut Query,
     f: &TimeFilters,
     limit: i64,
     offset: i64,
@@ -726,9 +755,27 @@ async fn read_page(
     read: usize,
 ) -> Result<Page, WireError> {
     walk.take(r, read)?;
-    let v = r
+    let v = match r
         .get(&page_path(q, limit, offset), "the time entries")
-        .await?;
+        .await
+    {
+        Ok(v) => v,
+        // a Redmine that does not take id as a sort key: once more by the day alone, and so on
+        // for the pages after it. Not for what the key, the account or the pace refused
+        Err(e) if q.sort == SORT && sort_refused(&e) => {
+            walk.take(r, read)?;
+            q.sort = SORT_BY_DAY;
+            let v = r
+                .get(&page_path(q, limit, offset), "the time entries")
+                .await?;
+            r.call.upstream.note(&format!(
+                "sort={SORT} was refused ({}); asked again with sort={SORT_BY_DAY}",
+                e.status
+            ));
+            v
+        }
+        Err(e) => return Err(e),
+    };
     let entries = v["time_entries"].as_array().cloned().unwrap_or_default();
     let mut ids: Vec<u64> = entries
         .iter()
@@ -749,7 +796,7 @@ async fn read_page(
         if !matches(&e, f, q.user, q.activity.as_ref()) {
             continue;
         }
-        let (scope, ok) = place(r, &e, &issues).await?;
+        let (scope, ok) = place(r, &e, &issues, Some((walk, read))).await?;
         if !ok {
             page.left_out.push((e, scope));
             continue;
@@ -771,8 +818,8 @@ pub(super) async fn list(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
     if let Some(i) = f.issue {
         admitted_filter_issue(r, i).await?;
     }
-    let q = query(r, &f, project.id).await?;
-    let page = read_page(r, &q, &f, limit, offset, &walk, 0).await?;
+    let mut q = query(r, &f, project.id).await?;
+    let page = read_page(r, &mut q, &f, limit, offset, &walk, 0).await?;
     let next = next_offset(offset, limit, page.got, page.total);
     let hours: f64 = page
         .taken
@@ -813,7 +860,7 @@ pub(super) async fn show(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
     let id = entry_id(r.call)?;
     let e = entry(r, id).await?;
     let issues = issues_for(r, &e).await?;
-    let (scope, ok) = place(r, &e, &issues).await?;
+    let (scope, ok) = place(r, &e, &issues, None).await?;
     if !ok {
         return Err(outside(r, id));
     }
@@ -970,7 +1017,7 @@ pub(super) async fn update(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
     // read again now: held to the target and to the account, just before it is written
     let e = entry(r, id).await?;
     let issues = issues_for(r, &e).await?;
-    let (scope, ok) = place(r, &e, &issues).await?;
+    let (scope, ok) = place(r, &e, &issues, None).await?;
     if !ok {
         return Err(outside(r, id));
     }
@@ -1115,9 +1162,9 @@ fn value_of(e: &Value, criterion: &str, groups: &ActivityGroups) -> (String, Str
     match criterion {
         "project" => named(&e["project"]),
         "user" => named(&e["user"]),
-        "activity" => match int(&e["activity"]["id"]).and_then(|a| groups.get(&a)) {
-            // a project's own activity counts with the site's it stands in for
-            Some((parent, name)) => (parent.to_string(), name.clone()),
+        // a project's own activity counts with the site's it stands in for
+        "activity" => match groups.of(&e["activity"]) {
+            Some((site, name)) => (site.to_string(), name),
             None => named(&e["activity"]),
         },
         "status" => named(&issue["status"]),
@@ -1139,9 +1186,36 @@ fn value_of(e: &Value, criterion: &str, groups: &ActivityGroups) -> (String, Str
     }
 }
 
-/// #903 (M2): an activity of a project's own (`parent_id`: the site's it overrides) → the site's
-/// id and name, so the two make one row as in Redmine's report.
-type ActivityGroups = HashMap<u64, (u64, String)>;
+/// #903 (M2): an activity of a project's own → the site's it stands in for, so the two make one
+/// row as in Redmine's report: by its `parent_id` where Redmine says it, else by the site's
+/// activity of the same name (Redmine's project listing may give `{id, name}` alone).
+#[derive(Default)]
+struct ActivityGroups {
+    /// A project's activity → the site's id and name, by `parent_id`
+    by_parent: HashMap<u64, (u64, String)>,
+    /// The site's activities: id → name
+    site: HashMap<u64, String>,
+}
+
+impl ActivityGroups {
+    /// The site activity an entry's `activity` counts in, when it is not one of the site's.
+    fn of(&self, a: &Value) -> Option<(u64, String)> {
+        let id = int(&a["id"])?;
+        if let Some(g) = self.by_parent.get(&id) {
+            return Some(g.clone());
+        }
+        if self.site.contains_key(&id) {
+            return None;
+        }
+        let name = a["name"].as_str()?;
+        // only a name that is one site activity's: two of the same name say nothing
+        let mut same = self.site.iter().filter(|(_, n)| n.as_str() == name);
+        match (same.next(), same.next()) {
+            (Some((site, n)), None) => Some((*site, n.clone())),
+            _ => None,
+        }
+    }
+}
 
 /// The parent an activity names, as a number or as `{id}`.
 fn parent_of(x: &Value) -> Option<u64> {
@@ -1186,7 +1260,10 @@ async fn activity_groups(
                 .unwrap_or_default(),
         );
     }
-    let mut out = ActivityGroups::new();
+    let mut out = ActivityGroups {
+        site: names.clone(),
+        ..ActivityGroups::default()
+    };
     for x in &all {
         let (Some(id), Some(parent)) = (int(&x["id"]), parent_of(x)) else {
             continue;
@@ -1196,7 +1273,7 @@ async fn activity_groups(
             .cloned()
             .or_else(|| x["name"].as_str().map(String::from))
             .unwrap_or_default();
-        out.insert(id, (parent, name));
+        out.by_parent.insert(id, (parent, name));
     }
     Ok(out)
 }
@@ -1264,6 +1341,45 @@ fn rows(
     }
 }
 
+/// The columns from `from` to `to`, each period once, as Redmine's report heads them; past
+/// [`PERIODS_MAX`], refused.
+fn periods_of(
+    columns: Columns,
+    from: jiff::civil::Date,
+    to: jiff::civil::Date,
+) -> Result<Vec<String>, WireError> {
+    let mut periods: Vec<String> = Vec::new();
+    let mut d = Some(from);
+    while let Some(day) = d.filter(|day| *day <= to) {
+        if periods.len() == PERIODS_MAX {
+            return Err(fail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "more than {PERIODS_MAX} columns from {from} to {to}, past what Redmine's report shows; narrow --from/--to or take wider --columns"
+                ),
+            ));
+        }
+        periods.push(columns.label(day));
+        d = columns.next(day);
+    }
+    Ok(periods)
+}
+
+/// The header: a column per criterion, a column per period, the total.
+fn header_of(by: &[&str], periods: &[String]) -> Vec<String> {
+    by.iter()
+        .map(|c| {
+            CRITERIA
+                .iter()
+                .find(|(n, _)| n == c)
+                .map_or(*c, |(_, l)| *l)
+                .to_string()
+        })
+        .chain(periods.iter().cloned())
+        .chain([TOTAL.to_string()])
+        .collect()
+}
+
 /// A CSV field, on one line (a control character is a space): quoted when it holds a comma or a
 /// quote, or starts or ends with a space, its quotes doubled.
 fn csv_field(s: &str) -> String {
@@ -1287,7 +1403,7 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
     if let Some(i) = f.issue {
         admitted_filter_issue(r, i).await?;
     }
-    let q = query(r, &f, project.id).await?;
+    let mut q = query(r, &f, project.id).await?;
     let mut taken: Vec<Value> = Vec::new();
     let mut left_out = 0usize;
     let mut read = 0usize;
@@ -1301,7 +1417,7 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
         )
     };
     loop {
-        let page = read_page(r, &q, &f, PAGE_MAX, offset, &walk, read).await?;
+        let page = read_page(r, &mut q, &f, PAGE_MAX, offset, &walk, read).await?;
         // M1: without Redmine's count, the end of the walk cannot be told from a short page
         if page.total.is_none() {
             return Err(fail(
@@ -1347,7 +1463,7 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
         projects.sort_unstable();
         activity_groups(r, &projects, &walk, read).await?
     } else {
-        ActivityGroups::new()
+        ActivityGroups::default()
     };
     if left_out > 0 {
         // for the audit: what the target left out of the sums
@@ -1356,6 +1472,27 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
         ));
     }
     if taken.is_empty() {
+        // CSV is a table to read, empty or not: its header, and nothing after it
+        if csv {
+            let parse = |d: &Option<String>| d.as_deref().and_then(|s| s.parse().ok());
+            let periods = match (parse(&f.from), parse(&f.to)) {
+                (Some(a), Some(b)) => periods_of(columns, a, b)?,
+                _ => Vec::new(),
+            };
+            let header: Vec<String> = header_of(&by, &periods);
+            let line = header
+                .iter()
+                .map(|c| csv_field(c))
+                .collect::<Vec<_>>()
+                .join(",");
+            return Ok(Outcome {
+                items: vec![item(
+                    listed_scope,
+                    json!({"kind": "header", "columns": header, "line": line}),
+                )],
+                ..Outcome::default()
+            });
+        }
         return Ok(Outcome {
             message: zone_line(r.call)?,
             ..Outcome::default()
@@ -1385,20 +1522,7 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
     };
     let from = parse(&f.from).unwrap_or_else(|| *dates.iter().min().expect("not empty"));
     let to = parse(&f.to).unwrap_or_else(|| *dates.iter().max().expect("not empty"));
-    let mut periods: Vec<String> = Vec::new();
-    let mut d = Some(from);
-    while let Some(day) = d.filter(|day| *day <= to) {
-        if periods.len() == PERIODS_MAX {
-            return Err(fail(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!(
-                    "more than {PERIODS_MAX} columns from {from} to {to}, past what Redmine's report shows; narrow --from/--to or take wider --columns"
-                ),
-            ));
-        }
-        periods.push(columns.label(day));
-        d = columns.next(day);
-    }
+    let periods = periods_of(columns, from, to)?;
     let counted: Vec<Counted<'_>> = taken
         .iter()
         .zip(&dates)
@@ -1418,18 +1542,7 @@ pub(super) async fn summary(r: &mut Redmine_<'_>) -> Result<Outcome, WireError> 
     let grand: f64 = counted.iter().map(|c| c.hours).sum();
 
     // the table: a column per criterion, a column per period, the total
-    let header: Vec<String> = by
-        .iter()
-        .map(|c| {
-            CRITERIA
-                .iter()
-                .find(|(n, _)| n == c)
-                .map_or(*c, |(_, l)| *l)
-                .to_string()
-        })
-        .chain(periods.iter().cloned())
-        .chain([TOTAL.to_string()])
-        .collect();
+    let header = header_of(&by, &periods);
     let cells = |level: Option<usize>, label: &str, hours: &BTreeMap<String, f64>, total: f64| {
         // the total row says so in the first criterion's column; without one, the header does
         let mut row: Vec<String> = vec![String::new(); by.len()];
@@ -1616,7 +1729,7 @@ pub(super) fn commands(project: impl Fn() -> ArgSpec) -> Vec<CommandSpec> {
         command("time show", "Show a time entry", TIME_READ, vec![id()]),
         command(
             "time activities",
-            "List the time entry activities --activity takes, with their ids",
+            "List the site's time entry activities --activity takes, with their ids",
             TIME_READ,
             vec![project()],
         ),
@@ -1664,6 +1777,23 @@ mod tests {
         assert_eq!(Columns::Month.next(d("2026-12-16")), Some(d("2027-01-01")));
         assert_eq!(Columns::Year.next(d("2026-12-16")), Some(d("2027-01-01")));
         assert_eq!(Columns::Day.next(d("2026-12-31")), Some(d("2027-01-01")));
+    }
+
+    /// Every criterion is either `time_read`'s own or read from the issue, never both, never
+    /// neither: a new one is placed on purpose.
+    #[test]
+    fn every_criterion_is_in_exactly_one_list() {
+        for (c, _) in CRITERIA {
+            let n = [TIME_READ_CRITERIA, ISSUE_CRITERIA]
+                .iter()
+                .filter(|l| l.contains(c))
+                .count();
+            assert_eq!(n, 1, "{c}");
+        }
+        assert_eq!(
+            TIME_READ_CRITERIA.len() + ISSUE_CRITERIA.len(),
+            CRITERIA.len()
+        );
     }
 
     #[test]

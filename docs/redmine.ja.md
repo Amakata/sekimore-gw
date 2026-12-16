@@ -161,7 +161,7 @@ sgw var set redmine/basic_password --secret
 | `issue create --subject <text> [--description …] [--tracker <id>] [--priority <id>] [--project <id>]` | `create` |
 | `time list [<時間の絞り込み>] [--limit n] [--offset n]`（#903） | `time_read` |
 | `time show --id <n>` | `time_read` |
-| `time activities [--project <id>]`: `--activity` に使える作業分類（`meta --kind activity` は `read` のもの） | `time_read` |
+| `time activities [--project <id>]`: `--activity` に使えるサイトの作業分類。プロジェクト独自のものは出さない（`meta --kind activity` は `read` のもの） | `time_read` |
 | `time summary [<時間の絞り込み>] [--by <条件>] [--columns day\|week\|month\|year] [--csv]` | `time_read` |
 | `time log [--issue <n>] [--project <id>] --hours <h> [--date <d>] [--activity <name>] [--comment <text>]` | `time_log` |
 | `time update --id <n> [--hours <h>] [--date <d>] [--activity <name>] [--comment <text>]` | `time_log` |
@@ -275,7 +275,9 @@ category 42 画面
 - 時間は `1.5` か `1:30`。0 より大きく 1000 未満。コメントは 1024 文字まで。
 - Redmine の答えも絞り込みに照らし直す。絞り込みを無視する Redmine でも一覧は広がらない。
 
-`time list` は 1 行に 1 件、新しい日から（Redmine の順）。最後にそのページの合計:
+`time list` は 1 ページと、その作業時間のチケット、場所を確かめるプロジェクトを、summary と同じ
+1 回の呼び出しの予算（100 リクエストか 20 秒）の中で読む。超えたらそう言って失敗する（502）。
+1 行に 1 件、新しい日から。最後にそのページの合計:
 
 ```text
 104 2026-12-02 1.00h | Bot (1) | Development | #14
@@ -298,15 +300,17 @@ more: --offset 2
   `deny: [redmine:read]` も無い）ときだけ使え、そうでなければ Redmine に問う前に拒む（403）。
   `user`、`activity`、`project` は `time_read` だけで使える。ターゲットが与えている権限はゲートウェイが
   呼び出しごとに伝える（`grants`、[サイドカーのプロトコル](sidecar-protocol.md#what-crosses)）。
-  伝えない呼び出し（古いゲートウェイ）は `read` が無いものとする。
-- プロジェクト独自の作業分類のうち、サイトの作業分類の代わりのもの（`parent_id`）は、レポートと同じく
-  サイトの作業分類の行に数える。
+  伝えない呼び出し（古いゲートウェイ）は `read` が無いものとする。プラグインのインスタンスにも
+  伝える（送るのはゲートウェイで、何がサイドカーを動かしていても同じ）。
+- プロジェクト独自の作業分類は、レポートと同じく、その代わり元のサイトの作業分類の行に数える。
+  Redmine のプロジェクトの一覧が `parent_id` を返せばそれで、返さなければ同じ名前のサイトの作業分類
+  （1 つだけのとき）で決める。
 - `--columns day|week|month|year`（既定は `month`。レポートと同じ）: `--from`（無ければ最初の
   作業日）から `--to`（無ければ最後）までの期間ごとに列を作る。空の期間も列にする。見出しは
   レポートと同じ（`2026-12-01`、ISO 週の `2026-49`、月の `2026-1`、`2026`）。レポートが止まる
   100 列を超えると拒む。日付を絞るか、広い列にする。
 - `Total time` の列と `Total time` の行。時間は小数 2 桁。
-- 出力は文字の表（その後に件数と時間の 1 行）、`--csv`（見出しと行だけ。後に何も付けない）、
+- 出力は文字の表（その後に件数と時間の 1 行）、`--csv`（見出しと行だけ。後に何も付けない。作業時間が無ければ見出しだけで、`(no results)` は出さない）、
   `--json`（1 行が 1 項目。`kind` は `header`、`row`、`total`。行には `level`、上の行の値も含めた
   `criteria`、列ごとの `hours`、`total`）。`--json` のとき `--csv` が変えるのは各項目の `line` だけ。
 
@@ -327,6 +331,7 @@ Total time                  1.50     6.50        8.00
 20 秒まで読む（プロジェクト、アカウント、作業分類、チケット、ページの、呼び出しのすべてのリクエストを数える）。
 超えたらそう言って失敗し、途中までの表は出さない。絞り込みで狭める。`total_count` の無い答えも失敗にする（502）。
 最後のページか短いページかが分からないため。ページは `sort=spent_on:desc,id:desc` の一つの順で問う。
+これを断る Redmine（4xx か 5xx）には `sort=spent_on:desc` で 1 回だけ問い直し、以後のページもそうする。監査に残す。
 読んでいる間に作業時間が変わった（Redmine の件数と読んだ件数が違う、同じ作業時間が 2 つのページに出た）ときも
 失敗する（409）。もう一度実行する。
 

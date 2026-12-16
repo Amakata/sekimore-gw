@@ -453,8 +453,9 @@ denying nothing.
    `allow` / `deny`, as written, and (0.3.6+, #903) `grants`, the permissions the target grants
    in effect: its `allow`, less its own `deny` and the project-wide one (#849), sorted. A kind
    may narrow what a command shows by them (Redmine's `time summary` shows what an issue is only
-   where `read` is granted). `grants` is absent from an older gateway and from the `/command`
-   that makes a rule or resolves a target; a sidecar takes it absent as granting nothing beyond
+   where `read` is granted). Every sidecar with targets gets it, a built-in, a plugin instance or
+   one of one's own. `grants` is absent from an older gateway and from the `/command` that
+   makes a rule or resolves a target; a sidecar takes it absent as granting nothing beyond
    the command's own permission. It never widens a call: the gateway has already decided it.
 2. For a command with `locate`, the gateway first sends the same request to `POST /locate`. The
    sidecar answers where the items the command would act on are, as `items` with `scope` and no

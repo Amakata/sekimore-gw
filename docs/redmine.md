@@ -166,7 +166,7 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 | `issue create --subject <text> [--description …] [--tracker <id>] [--priority <id>] [--project <id>]` | `create` |
 | `time list [<time filters>] [--limit n] [--offset n]` (#903) | `time_read` |
 | `time show --id <n>` | `time_read` |
-| `time activities [--project <id>]`: the activities `--activity` takes (`meta --kind activity` is `read`'s) | `time_read` |
+| `time activities [--project <id>]`: the site's activities `--activity` takes, not a project's own (`meta --kind activity` is `read`'s) | `time_read` |
 | `time summary [<time filters>] [--by <criteria>] [--columns day\|week\|month\|year] [--csv]` | `time_read` |
 | `time log [--issue <n>] [--project <id>] --hours <h> [--date <d>] [--activity <name>] [--comment <text>]` | `time_log` |
 | `time update --id <n> [--hours <h>] [--date <d>] [--activity <name>] [--comment <text>]` | `time_log` |
@@ -287,7 +287,9 @@ project-wide `deny: [redmine:time_log]` takes logging off every target.
 - What Redmine answers is held to the filters again, so a Redmine that ignores one does not
   widen the listing.
 
-`time list` prints one entry a line, newest day first, Redmine's order, then the page's total:
+`time list` reads one page, its entries' issues and the projects they are placed by, within the
+same budget per call as the summary (100 requests or 20 s); past it the call fails (502) and
+says so. It prints one entry a line, newest day first, then the page's total:
 
 ```text
 104 2026-12-02 1.00h | Bot (1) | Development | #14
@@ -310,16 +312,19 @@ more: --offset 2
   `deny`, and not `deny: [redmine:read]` project-wide), and refused (403) elsewhere, before
   Redmine is asked. `user`, `activity` and `project` need `time_read` alone. The gateway says
   what the target grants with each call (`grants`, [sidecar protocol](sidecar-protocol.md#what-crosses));
-  a call without it (an older gateway) is taken as without `read`.
-- A project's own activity that stands in for a site's (its `parent_id`) counts in the site
-  activity's row, as in the report.
+  a call without it (an older gateway) is taken as without `read`. A plugin instance gets it
+  too: it is the gateway's to send, whatever runs the sidecar.
+- A project's own activity counts in the row of the site's it stands in for, as in the report:
+  by its `parent_id` where Redmine's project listing gives one, else by the site activity of the
+  same name (when exactly one has it).
 - `--columns day|week|month|year` (default `month`, as the report's): a column for every period
   from `--from` (else the first entry) to `--to` (else the last), the empty ones too, headed as
   the report heads them (`2026-12-01`, `2026-49` the ISO week, `2026-1` the month, `2026`). Past
   100 columns, as the report stops, the call is refused: narrow the dates or take wider columns.
 - A `Total time` column and a `Total time` row. Hours have two decimals.
 - A text table, then a line with the count of entries and their hours; `--csv` (the header and
-  the rows, nothing after them); or `--json` (an item a row: `kind` `header`, `row` or `total`;
+  the rows, nothing after them; with no entries, the header alone, never `(no results)`); or
+`--json` (an item a row: `kind` `header`, `row` or `total`;
   a row's `level`, `criteria` with the values of the rows above it too, `hours` by column,
   `total`). With `--json`, `--csv` changes only each item's `line`.
 
@@ -342,7 +347,9 @@ the activities, the issues, the pages). Past that it fails, saying so, with no p
 narrow it with the filters. A Redmine that answers without `total_count` fails it too (502): its
 last page cannot be told from a short one. When the entries change while they are read
 (Redmine's count and what was read differ, or an entry comes on two pages), it fails (409): run
-it again. The pages are asked in one order, `sort=spent_on:desc,id:desc`.
+it again. The pages are asked in one order, `sort=spent_on:desc,id:desc`; a Redmine that
+refuses it (4xx or 5xx) is asked once more with `sort=spent_on:desc`, for that page and the ones
+after it, and the audit says so.
 
 `time log` logs time on `--issue`, else on the project (`--project`, else the target's), as the
 Redmine account the API key signs in as, and no other: no `user_id` is ever sent, and `--user`
