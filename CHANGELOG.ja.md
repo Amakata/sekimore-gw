@@ -11,6 +11,16 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.5（2026-12-16）
+
+0.3 系列のパッチリリース。新しいホストで `sgw update --apply` が承認を記録するようになり、初回起動から承認した設定で動く。端末なしで `sgw update --apply` を実行するスクリプトは exit 1 になることがある: UPGRADING の 0.3.5 を参照。
+
+### Fix
+
+- 新しいホストの `sgw update --apply` が gateway のデータ volume を作り、compose と `config.yml` の承認を記録する。初回起動からそれが動き、`sgw restart` は何も聞き直さない。途中で止まった実行は何も記録しない (#900)
+- ファイルが最新でも、データ volume がないとき、または `config.yml` が承認されたことのないものを求めるとき、`sgw update --apply` は承認の確認を行う。端末なしで `--approve` もないときは exit 1 (#900)
+- `sgw update` は、このホストがまだ設定を承認していないことを言い、`--apply` は記録先が他のプロジェクトの volume だったとき exit 1 になる (#900)
+
 ## 0.3.4（2026-12-15）
 
 0.3 系列のパッチリリース。上げるときに変えるものはない: `sgw update --apply`。一部の人だけが使うサイドカーに `optional: true` を書けるようになった。

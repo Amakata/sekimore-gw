@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.4 -->
+<!-- reviewed-up-to: 0.3.5 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -76,8 +76,8 @@
 | 0.3.2-beta.13 | 下の 0.3.2-beta.14。**`relay.project.permissions` に無いサイドカーの操作を書いているときだけ: 先に `sgw check` を実行する** |
 | 0.3.2-beta.14 – 0.3.2-beta.17 | なし。`sgw update --apply`（変更は下の 0.3.2 の節にある） |
 | 0.3.2-beta.18 | なし。0.3.2 は 0.3.2-beta.18 の版番号を正式なものにしただけ。`sgw update --apply` |
-| 0.3.2 – 0.3.3 | なし。0.3.3 は修正だけ。`sgw update --apply` |
-| 0.3.1、または 0.2.x から 0.3.2 または 0.3.3 へ | 下の 0.3.2。**全員: `sgw update --migrate`、次に `--migrate --apply`（求められたら `--take-mine`）、次に `sgw update --apply --force`、最後に Rebuild Container** |
+| 0.3.2 – 0.3.4 | 下の 0.3.5。**端末なしで `sgw update --apply` を実行するスクリプトがあるときだけ**。なければ何もしない: `sgw update --apply` |
+| 0.3.1、または 0.2.x から 0.3.2 以降へ | 下の 0.3.2。**全員: `sgw update --migrate`、次に `--migrate --apply`（求められたら `--take-mine`）、次に `sgw update --apply --force`、最後に Rebuild Container** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1542,3 +1542,16 @@ sgw のサイドカーの変更すべて、ほかのサービスではプロジ�
 6. Rebuild Container、そして `sgw verify`。新しいファイルをコミットする（`git add -A`）
 
 移行が通る節は `sgw update --notes --since <今の版>` で読める。0.3.2-beta.N のプロジェクトはどれも要らない: `sgw update --apply`、そして Rebuild Container。
+
+## 0.3.5 新しいホストの初回起動から、承認した設定で動く
+
+**端末なしで `sgw update --apply` を実行するスクリプトがあるときだけ。** 自分で打つ場合、やることは変わらない: 新しいホストの最初の `y` が記録されるようになり、Reopen in Container のあとの `sgw restart` は要らなくなった。
+
+`sgw update --apply` は、sgw のファイルが最新でも、次の start が使う gateway のデータ volume がないとき、または `config.yml` がこのホストの承認したことのないものを求めるとき、承認の確認を行う。端末がなく `--approve` / `--approve-config` もないと、これまで「最新」と答えていたところで `Approve them with …` と出て exit 1 になる。次の場合に起きる:
+
+- 新しいホスト（`sgw init` のあとの `sgw update --apply`）と、データ volume を消したあと。承認するものがあるとき
+- ホストの記録が読めず（Keychain が答えない、記録のロールバック）、`config.yml` が何かを求めるとき。gateway が動かしているものを信用できないので聞く
+- `config.yml` が何かを求め、volume に設定がないとき（前の記録が失敗した、またはこの gateway では何も承認されていない）
+- 端末の有無にかかわらず、記録先が他のプロジェクトのデータ volume だったとき。exit 1 になり、volume の名前を出す
+
+スクリプトは、承認の内容を読んだうえで `--approve` と `--approve-config` を渡す（`sgw update` が見せる）か、一度端末で実行する。`config.yml` が空（`{}`、`---`、コメントだけ）のプロジェクトは何も求めず、変わらない。
