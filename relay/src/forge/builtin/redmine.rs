@@ -1879,6 +1879,21 @@ impl Builtin for Redmine {
         vec![API_KEY]
     }
 
+    /// #902: Redmine's own 401 for a missing or wrong API key asks for Basic too, in its realm
+    /// (`WWW-Authenticate: Basic realm="Redmine API"`), which tells it from a proxy's
+    fn own_unauthorized(
+        &self,
+        _deployment: Option<&str>,
+        headers: &reqwest::header::HeaderMap,
+    ) -> bool {
+        const OWN_REALM: &str = "realm=\"Redmine API\"";
+        headers
+            .get_all(reqwest::header::WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.contains(OWN_REALM))
+    }
+
     fn target_schema(&self) -> Option<Value> {
         Some(super::closed_schema(
             &[

@@ -1443,9 +1443,43 @@ impl SidecarConfig {
             }
             _ => {}
         }
+        // #902: Basic auth for a proxy in front of the service: both or neither, on a kind that
+        // reaches a service and does not need `Authorization` for its own credential
+        let basic: Vec<&str> = self
+            .credentials
+            .keys()
+            .map(String::as_str)
+            .filter(|k| crate::forge::builtin::BASIC_CREDENTIALS.contains(k))
+            .collect();
+        if !basic.is_empty() {
+            let pair = format!(
+                "credentials.{} and {}",
+                crate::forge::builtin::BASIC_USERNAME,
+                crate::forge::builtin::BASIC_PASSWORD
+            );
+            if !b.needs_host() {
+                return Err(bad(format!(
+                    "{pair} are Basic auth in front of a service, and builtin {kind} reaches none; remove them"
+                )));
+            }
+            if let Some(why) = b.basic_refused(self.deployment.as_deref()) {
+                return Err(bad(format!("{pair} cannot be set: {why}")));
+            }
+            if basic.len() != 2 {
+                return Err(bad(format!(
+                    "{pair} go together (HTTP Basic auth for a proxy in front of the service); credentials lists only {}",
+                    basic[0]
+                )));
+            }
+        }
         let mut want: Vec<&str> = b.credentials(self.deployment.as_deref());
         want.sort_unstable();
-        let have: Vec<&str> = self.credentials.keys().map(String::as_str).collect();
+        let have: Vec<&str> = self
+            .credentials
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !basic.contains(k))
+            .collect();
         if want != have {
             return Err(bad(format!(
                 "builtin {kind}{} takes the credentials [{}]; credentials lists [{}]",
@@ -3268,6 +3302,67 @@ mod tests {
             e.contains("relay.sidecars.github: optional is for a command sidecar"),
             "{e}"
         );
+    }
+
+    /// #902: Basic auth for a proxy in front of a built-in's site: both credentials or neither,
+    /// references like the rest (so `sgw login` asks for them), on a kind that reaches a service
+    /// and does not need `Authorization` for its own credential.
+    #[test]
+    fn basic_auth_is_a_pair_on_a_kind_that_can_send_it() {
+        let body = |sidecars: &str| {
+            format!(
+                "allow_domains: [github.com, redmine.example.com, jira.example.com]\ndomain_handlers:\n  github.com: {{ handler: github }}\n  redmine.example.com: {{ handler: https-relay }}\n  jira.example.com: {{ handler: https-relay }}\nrelay:\n  project:\n    name: x\n  sidecars:\n{sidecars}"
+            )
+        };
+        let err = |sidecars: &str| {
+            p(&body(sidecars))
+                .and_then(|c| c.resolve())
+                .unwrap_err()
+                .to_string()
+        };
+        let redmine = "    redmine: { plugin: redmine, host: redmine.example.com, credentials: { api_key: \"{redmine/api_key}\", basic_username: \"{redmine/basic_username}\", basic_password: \"{redmine/basic_password}\" } }\n";
+        let r = p(&body(redmine)).unwrap().resolve().unwrap();
+        assert_eq!(
+            r.var_refs(),
+            vec![
+                "redmine/api_key",
+                "redmine/basic_password",
+                "redmine/basic_username"
+            ]
+        );
+        // one of the two
+        let e = err(&redmine.replace(", basic_password: \"{redmine/basic_password}\"", ""));
+        assert!(
+            e.contains(
+                "relay.sidecars.redmine: credentials.basic_username and basic_password go together"
+            ) && e.contains("lists only basic_username"),
+            "{e}"
+        );
+        // a value, not a reference
+        let e = err(&redmine.replace("\"{redmine/basic_password}\"", "hunter2"));
+        assert!(
+            e.contains("credentials.basic_password must be a reference to the secret store"),
+            "{e}"
+        );
+        // Jira and Confluence send their own credential in Authorization
+        for (kind, d, cred) in [
+            ("jira", "datacenter", "token"),
+            ("jira", "cloud", "api_token: \"{j/t}\", email"),
+            ("confluence", "datacenter", "token"),
+        ] {
+            let e = err(&format!(
+                "    {kind}: {{ plugin: {kind}, host: jira.example.com, deployment: {d}, credentials: {{ {cred}: \"{{j/x}}\", basic_username: \"{{j/u}}\", basic_password: \"{{j/p}}\" }} }}\n"
+            ));
+            assert!(
+                e.contains(&format!(
+                    "relay.sidecars.{kind}: credentials.basic_username and basic_password cannot be set: "
+                )) && e.contains("Authorization"),
+                "{kind} {d}: {e}"
+            );
+        }
+        // a kind that reaches no service
+        let e = err("    echo: { builtin: echo, socket: /run/s/echo.sock, resources: [echo], credentials: { basic_username: \"{e/u}\", basic_password: \"{e/p}\" } }\n");
+        assert!(e.contains("builtin echo reaches none"), "{e}");
     }
 
     /// #366: a command sidecar names resources of its own and takes its credentials from the
