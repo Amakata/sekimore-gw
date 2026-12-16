@@ -262,15 +262,20 @@ Short (#676): `id`, `subject`, `type`, `status`, `priority`, `assignee` and `ass
 - Each issue a listing gets is held to the filters it sent (#905): `--status` (a status's id; `open` and
   `closed` only where the issue's status says `is_closed`), `--type`, `--priority`, `--version`,
   `--label`, `--parent`, `--assignee` and `--author` (not `me`: Redmine's `me` takes the account's
-  groups too), `--due`, `--since` and `--created-since`. One issue that does not match means this
+  groups too), `--due` (the day after is taken too: Redmine reads `<=` in the account's zone),
+  `--since` and `--created-since`. One issue that does not match means this
   Redmine ignores that filter (an older one ignores `parent_id`): the listing is refused, naming the
-  option, rather than answered unfiltered. `--query` cannot be checked.
-- An older Redmine refuses `updated_on` / `created_on` as a date-time (422). The listing then asks
+  option, rather than answered unfiltered, with what to use instead (`--status all`; for the
+  dates, `--sort updated`). `--query` cannot be checked. A time is read in RFC 3339 or an older
+  Redmine's `2026/12/01 10:00:00 +0900`; any other form is refused.
+- An older Redmine refuses `updated_on` / `created_on` as a date-time (422, naming the field; a
+  422 that names no date is passed on as Redmine said it). The listing then asks
   again by the day (the UTC day of 12 hours before the time, which starts no later in any zone),
   leaves out the issues before the time, and says so in a line before `more:`, with how many of this
   page's issues in the target it left out. An issue from before any zone's reading of that day means
   Redmine ignored the date: the listing is refused. Paging still follows what Redmine answered. A Redmine that
   refuses the date as well is refused with its words and `--sort updated` as what to use instead.
+  Each page asks the date-time first again, so such a listing costs one refused request a page.
 - A write reads the issue again and holds it to the target itself just before it writes.
 - `transitions` and `fields` are checked by the sidecar (the gateway sends the target's settings).
 - A status or field Redmine silently drops is read back and said, not reported as done. An update

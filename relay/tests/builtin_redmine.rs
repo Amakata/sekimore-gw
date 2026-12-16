@@ -140,6 +140,12 @@ struct Mock {
     ignores_parent: bool,
     /// #905: a Redmine that takes `updated_on` / `created_on` and ignores it
     ignores_dates: bool,
+    /// #905: a Redmine that ignores `status_id`
+    ignores_status: bool,
+    /// #905: a Redmine that ignores `due_date`
+    ignores_due: bool,
+    /// #905: a Redmine that refuses `tracker_id` (422), as it does a value it cannot read
+    refuses_tracker: bool,
 }
 
 /// #676: two trackers whose names differ only in case, as an instance may have
@@ -299,7 +305,8 @@ impl Mock {
             "id": id,
             "project": {"id": pid, "name": self.projects[&pid].0.to_uppercase()},
             "subject": i["subject"],
-            "status": {"id": sid, "name": sname},
+            // #905: as a current Redmine writes it
+            "status": {"id": sid, "name": sname, "is_closed": sid == 5},
             "priority": {"id": i["priority_id"], "name": PRIORITIES.iter().find(|(p, _)| Some(*p) == i["priority_id"].as_u64()).map_or("P", |(_, n)| n)},
             "tracker": {"id": i["tracker_id"].as_u64().unwrap_or(1), "name": TRACKERS.iter().find(|(t, _)| *t == i["tracker_id"].as_u64().unwrap_or(1)).unwrap().1},
             "due_date": i["due_date"],
@@ -439,6 +446,9 @@ impl Mock {
                 // #905: an older Redmine refuses a filter value as it validates a query: 422,
                 // `{"errors": ["<the field's label> <activerecord's invalid>"]}`, in the account's
                 // language (shape and words as remembered; on the real-site check list)
+                if self.refuses_tracker && q.contains_key("tracker_id") {
+                    return (422, json!({ "errors": ["Tracker is invalid"] }));
+                }
                 for (k, en, ja) in [
                     ("updated_on", "Updated", "更新日"),
                     ("created_on", "Created", "作成日"),
@@ -512,11 +522,12 @@ impl Mock {
                         })
                     })
                     .filter(|(_, i)| {
-                        q.get("due_date").is_none_or(|d| {
-                            let to = d.strip_prefix("<=").expect("due_date is <=…");
-                            assert_eq!(to.len(), 10, "{to}");
-                            i["due_date"].as_str().is_some_and(|due| due <= to)
-                        })
+                        self.ignores_due
+                            || q.get("due_date").is_none_or(|d| {
+                                let to = d.strip_prefix("<=").expect("due_date is <=…");
+                                assert_eq!(to.len(), 10, "{to}");
+                                i["due_date"].as_str().is_some_and(|due| due <= to)
+                            })
                     })
                     .filter(|(_, i)| {
                         q.get("created_on").is_none_or(|c| {
@@ -527,7 +538,11 @@ impl Mock {
                     // #675: open is any status but Closed (5); `*` all; else the id
                     .filter(|(_, i)| {
                         let s = i["status_id"].as_u64().unwrap();
-                        match q.get("status_id").map(String::as_str) {
+                        match q
+                            .get("status_id")
+                            .map(String::as_str)
+                            .filter(|_| !self.ignores_status)
+                        {
                             None | Some("*") => true,
                             Some("open") => s != 5,
                             Some("closed") => s == 5,
@@ -2953,20 +2968,23 @@ async fn an_older_redmine_is_asked_by_the_day_and_the_rest_trimmed() {
             "{out}"
         );
         assert!(listing_queries(&r)[3].contains("updated_on=%3E%3D2026-11-30&"));
-        // with --json, the note is the message, beside the items
+        // with --json, the note and where to go on are the message, beside the items: a page of
+        // 12 (excluded) and 11 (before the time), with 10 behind it
         let (code, out, err) = sgw_agent(
             &cli,
-            &[&list[..], &["--since", "2026-12-01", "--json"]].concat(),
+            &[
+                &list[..],
+                &["--since", "2026-12-01", "--json", "--limit", "2"],
+            ]
+            .concat(),
         )
         .await;
         assert_eq!(code, 0, "{err}");
         let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["items"][0]["id"], 10, "{out}");
-        assert!(
-            v["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("this Redmine filters by date only"),
+        assert_eq!(v["items"], json!([]), "{out}");
+        assert_eq!(
+            v["message"],
+            "this Redmine filters by date only: it was asked by the day, and the sidecar left out issues before --since 2026-12-01T00:00:00Z (1 on this page)\nmore: --offset 2",
             "{out}"
         );
 
@@ -3154,4 +3172,143 @@ async fn a_redmine_that_takes_the_filters_is_asked_once() {
             && q[0].contains("created_on=%3E%3D2026-11-20T00%3A00%3A00Z&"),
         "{q:?}"
     );
+}
+
+/// #905: `--since` and `--created-since` together on an older Redmine: both asked by the day, an
+/// issue before either time left out, and the note names both.
+#[tokio::test]
+async fn both_dates_are_asked_by_the_day_together() {
+    let r = start().await;
+    add_ops_issues(&r);
+    {
+        let mut m = r.mock.lock().unwrap();
+        m.dates_by_day = true;
+        // 200 changed late on the 30th, created the 20th; 201 changed on the 1st, created the 25th
+        m.issues.get_mut(&200).unwrap()["updated_on"] = json!("2026-11-30T23:00:00Z");
+        m.issues.get_mut(&201).unwrap()["created_on"] = json!("2026-11-24T23:00:00Z");
+        m.issues.get_mut(&202).unwrap()["created_on"] = json!("2026-11-25T01:00:00Z");
+    }
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine",
+            "issue",
+            "list",
+            "--target",
+            "ops",
+            "--status",
+            "all",
+            "--since",
+            "2026-12-01",
+            "--created-since",
+            "2026-11-25",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    // asked from 11-30 and 11-24: 202 and 201 come back with 200 (not created since); 201 is
+    // before --created-since, 202 is after both
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("#202 "), "{out}");
+    assert_eq!(
+        lines[1..],
+        ["this Redmine filters by date only: it was asked by the day, and the sidecar left out issues before --since 2026-12-01T00:00:00Z and --created-since 2026-11-25T00:00:00Z (1 on this page)"],
+        "{out}"
+    );
+    let q = listing_queries(&r);
+    assert!(
+        q[1].contains("updated_on=%3E%3D2026-11-30&")
+            && q[1].contains("created_on=%3E%3D2026-11-24&"),
+        "{q:?}"
+    );
+}
+
+/// #905: a 422 that does not name a date is Redmine's own refusal, said as it is: not asked
+/// again by the day, and no advice about dates.
+#[tokio::test]
+async fn a_refusal_of_another_filter_is_not_taken_for_the_dates() {
+    let r = start().await;
+    r.mock.lock().unwrap().refuses_tracker = true;
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "issue", "list", "--target", "ops", "--since", "2w", "--type", "Bug",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0, "{out}");
+    assert!(
+        err.contains("Redmine did not take it: Tracker is invalid"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("--sort updated") && !err.contains("date"),
+        "{err}"
+    );
+    assert_eq!(listing_queries(&r).len(), 1);
+}
+
+/// #905: open and closed are held to the issue's `status.is_closed`: a Redmine that ignores
+/// `status_id` is refused with `--status all` as what to use.
+#[tokio::test]
+async fn open_and_closed_are_held_to_is_closed() {
+    let r = start().await;
+    add_ops_issues(&r);
+    let cli = cli_for(&r).await;
+    let list = ["redmine", "issue", "list", "--target", "ops"];
+    let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--status", "closed"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("#202 ") && out.lines().count() == 1,
+        "{out}"
+    );
+    let (code, out, err) = sgw_agent(&cli, &list).await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.lines().count(), 3, "{out}");
+
+    r.mock.lock().unwrap().ignores_status = true;
+    for status in ["open", "closed"] {
+        let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--status", status]].concat()).await;
+        assert_ne!(code, 0, "{status}: {out}");
+        assert!(
+            err.contains("does not filter by --status") && err.contains("use --status all"),
+            "{err}"
+        );
+    }
+    let (code, _, err) = sgw_agent(&cli, &[&list[..], &["--status", "all"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+}
+
+/// #905: `--due` is held to the day after too, as Redmine reads `<=` in the account's zone; a
+/// later due date, or none, is a Redmine that ignored it.
+#[tokio::test]
+async fn a_due_date_the_day_after_is_taken() {
+    let r = start().await;
+    add_ops_issues(&r);
+    r.mock.lock().unwrap().ignores_due = true;
+    let cli = cli_for(&r).await;
+    let due = [
+        "redmine",
+        "issue",
+        "list",
+        "--target",
+        "ops",
+        "--due",
+        "before:2026-12-01",
+    ];
+    // 200 is due 2026-12-01, the day after the last day asked
+    let (code, out, err) = sgw_agent(&cli, &[&due[..], &["--priority", "High"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("#200 "), "{out}");
+    // 201 is due in 2027; 202 has no due date
+    for more in [
+        &["--priority", "Normal"][..],
+        &["--label", "backend", "--status", "all"],
+    ] {
+        let (code, out, err) = sgw_agent(&cli, &[&due[..], more].concat()).await;
+        assert_ne!(code, 0, "{more:?}: {out}");
+        assert!(err.contains("does not filter by --due"), "{err}");
+    }
 }

@@ -1113,10 +1113,39 @@ struct Checks {
     ids: Vec<(&'static str, &'static str, Option<u64>)>,
     /// `--status closed` (`true`) or `open` (`false`)
     closed: Option<bool>,
-    /// `--due`: due on or before this day
+    /// `--due`: due on or before this day, as sent; the day after is taken too (see [`Checks::of`])
     due_by: Option<String>,
     /// (the option, the field, at or after this instant)
     after: Vec<(&'static str, &'static str, i64)>,
+}
+
+/// #905: when an issue changed or was made, as Redmine writes it: RFC 3339
+/// (`2026-12-01T10:00:00Z`), or an older Redmine's `2026/12/01 10:00:00 +0900`.
+fn redmine_time(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if let Some(at) = since::instant(t) {
+        return Some(at);
+    }
+    let b = t.as_bytes();
+    let old = t.is_ascii()
+        && b.len() == 25
+        && b[4] == b'/'
+        && b[7] == b'/'
+        && b[10] == b' '
+        && b[19] == b' '
+        && matches!(b[20], b'+' | b'-');
+    if !old {
+        return None;
+    }
+    since::instant(&format!(
+        "{}-{}-{}T{}{}:{}",
+        &t[..4],
+        &t[5..7],
+        &t[8..10],
+        &t[11..19],
+        &t[20..23],
+        &t[23..]
+    ))
 }
 
 /// How an issue of a listing stands against [`Checks`].
@@ -1150,15 +1179,18 @@ impl Checks {
             }
         }
         if let Some(by) = &self.due_by {
-            match issue["due_date"].as_str() {
-                Some(due) if since::day(due).is_some() && due <= by.as_str() => {}
+            // Redmine reads `due_date<=D` in the account's time zone, so an issue due the day
+            // after may come back; one due later, or with no due date, may not
+            let last = since::day(by).map(|d| d + 86_400);
+            match issue["due_date"].as_str().and_then(since::day) {
+                Some(due) if Some(due) <= last => {}
                 _ => return Ok(Fit::Fails("--due")),
             }
         }
         let mut fit = Fit::Fits;
         for (flag, field, from) in &self.after {
-            let at = issue[*field].as_str().and_then(since::instant).ok_or_else(|| {
-                format!("an issue's {field} is not a date-time with its zone, so {flag} cannot be checked")
+            let at = issue[*field].as_str().and_then(redmine_time).ok_or_else(|| {
+                format!("an issue's {field} is not a date-time with its zone, so {flag} cannot be checked; leave out {flag} and use --sort updated (newest change first) instead")
             })?;
             // a date-time: Redmine compares to the second (`> at - 1s`) a time it may keep finer
             // than it writes
@@ -1277,13 +1309,29 @@ fn dates_refused(recent: &Recent, created: Option<i64>, e: &WireError) -> WireEr
     )
 }
 
+/// #905: whether Redmine's refusal names the date fields (`Updated`, `Created`, in English or
+/// Japanese), so that a refusal of another filter is not taken for one of the dates.
+fn names_a_date(e: &WireError) -> bool {
+    let m = e.message.to_lowercase();
+    ["updated", "created", "更新日", "作成日"]
+        .iter()
+        .any(|w| m.contains(w))
+}
+
 /// #905: a Redmine that answered issues failing `flag`'s filter: it ignores that filter.
 fn ignored(r: &Redmine_<'_>, flag: &str) -> WireError {
     fail(
         StatusCode::BAD_GATEWAY,
         format!(
-            "{} does not filter by {flag}: it answered issues that do not match it (an older Redmine ignores some filters). Nothing is listed rather than a page that is not what was asked; leave out {flag}, or ask a human to check the Redmine",
-            r.host()
+            "{} does not filter by {flag}: it answered issues that do not match it (an older Redmine ignores some filters). Nothing is listed rather than a page that is not what was asked; {}, or ask a human to check the Redmine",
+            r.host(),
+            match flag {
+                "--status" => "use --status all and read each issue's status".to_string(),
+                "--since" | "--created-since" => format!(
+                    "leave out {flag} and use --sort updated (newest change first), reading until the first issue before the time"
+                ),
+                _ => format!("leave out {flag}"),
+            }
         ),
     )
 }
@@ -1430,19 +1478,20 @@ impl Redmine {
         let what = format!("the issues of {}", project.identifier);
         let ask = |by_day: bool| format!("/issues.json?{}", query(by_day));
         let dates = recent.since.is_some() || f.created.is_some();
-        // #905: an older Redmine refuses a date-time (422, in the account's language): ask again
-        // by the day, and trim the rest here
+        // #905: an older Redmine refuses a date-time (422, in the account's language, naming the
+        // field): ask again by the day, and trim the rest here. Each page is one call of its own,
+        // with nothing kept between calls, so every page of such a listing asks the date-time
+        // first and pays one refused request.
+        let refused = |e: &WireError| {
+            e.status == StatusCode::UNPROCESSABLE_ENTITY.as_u16() && names_a_date(e)
+        };
         let (v, by_day) = match r.get(&ask(false), &what).await {
             Ok(v) => (v, false),
-            Err(e) if dates && e.status == StatusCode::UNPROCESSABLE_ENTITY.as_u16() => {
-                match r.get(&ask(true), &what).await {
-                    Ok(v) => (v, true),
-                    Err(e) if e.status == StatusCode::UNPROCESSABLE_ENTITY.as_u16() => {
-                        return Err(dates_refused(&recent, f.created, &e))
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            Err(e) if dates && refused(&e) => match r.get(&ask(true), &what).await {
+                Ok(v) => (v, true),
+                Err(e) if refused(&e) => return Err(dates_refused(&recent, f.created, &e)),
+                Err(e) => return Err(e),
+            },
             Err(e) => return Err(e),
         };
         let issues = v["issues"].as_array().cloned().unwrap_or_default();
@@ -2465,10 +2514,6 @@ mod tests {
             fits(checks_of("*", &none, &[], Some("2026-11-30".into()), None)),
             Fit::Fits
         );
-        assert_eq!(
-            fits(checks_of("*", &none, &[], Some("2026-11-29".into()), None)),
-            Fit::Fails("--due")
-        );
         let mut undue = issue.clone();
         undue["due_date"] = Value::Null;
         assert_eq!(
@@ -2515,8 +2560,31 @@ mod tests {
             )),
             Fit::Fails("--status")
         );
+        // an older Redmine's form, the same instant
+        assert_eq!(
+            redmine_time("2026/12/01 19:00:00 +0900"),
+            since::instant("2026-12-01T10:00:00Z")
+        );
+        assert_eq!(redmine_time("2026/12/01 19:00:00 0900"), None);
+        let mut older = issue.clone();
+        older["updated_on"] = json!("2026/12/01 19:00:00 +0900");
+        assert_eq!(
+            checks_of("*", &recent(Some(at), vec![]), &[], None, None)
+                .of(&older, false)
+                .unwrap(),
+            Fit::Fits
+        );
+        // due: the day after is taken (Redmine reads <= in the account's zone), not later
+        assert_eq!(
+            fits(checks_of("*", &none, &[], Some("2026-11-29".into()), None)),
+            Fit::Fits
+        );
+        assert_eq!(
+            fits(checks_of("*", &none, &[], Some("2026-11-28".into()), None)),
+            Fit::Fails("--due")
+        );
         let mut odd = issue.clone();
-        odd["updated_on"] = json!("2026/12/01 10:00:00 +0900");
+        odd["updated_on"] = json!("2026-12-01 10:00:00");
         assert!(checks_of("*", &recent(Some(at), vec![]), &[], None, None)
             .of(&odd, false)
             .is_err());
