@@ -268,7 +268,8 @@ Short (#676): `id`, `subject`, `type`, `status`, `priority`, `assignee` and `ass
 - An older Redmine refuses `updated_on` / `created_on` as a date-time (422). The listing then asks
   again by the day (the UTC day of 12 hours before the time, which starts no later in any zone),
   leaves out the issues before the time, and says so in a line before `more:`, with how many of this
-  page's issues in the target it left out. Paging still follows what Redmine answered. A Redmine that
+  page's issues in the target it left out. An issue from before any zone's reading of that day means
+  Redmine ignored the date: the listing is refused. Paging still follows what Redmine answered. A Redmine that
   refuses the date as well is refused with its words and `--sort updated` as what to use instead.
 - A write reads the issue again and holds it to the target itself just before it writes.
 - `transitions` and `fields` are checked by the sidecar (the gateway sends the target's settings).

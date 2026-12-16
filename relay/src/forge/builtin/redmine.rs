@@ -1123,15 +1123,22 @@ struct Checks {
 #[derive(Debug, PartialEq)]
 enum Fit {
     Fits,
-    /// It fails this option of [`Checks::after`] only; by less than a second (`true`): Redmine
-    /// compares to the second (`> at - 1s`) a time it may keep finer than it writes
-    Early(&'static str, bool),
+    /// Asked by the day, it is before this option's time, on a day Redmine may have read as that
+    /// day: the sidecar leaves it out
+    Early(&'static str),
     /// It fails this option, which Redmine was asked to filter by
     Fails(&'static str),
 }
 
+/// #905: the earliest time a Redmine asked from [`covering_day`] answers, whatever zone it reads
+/// the day in: the day's start in UTC+14.
+fn earliest_by_day(at: i64) -> i64 {
+    (at - 12 * 3_600).div_euclid(86_400) * 86_400 - 14 * 3_600
+}
+
 impl Checks {
-    fn of(&self, issue: &Value) -> Result<Fit, String> {
+    /// `by_day`: Redmine was asked the dates by the day ([`covering_day`]).
+    fn of(&self, issue: &Value, by_day: bool) -> Result<Fit, String> {
         for (flag, at, want) in &self.ids {
             if issue.pointer(at).and_then(int) != *want {
                 return Ok(Fit::Fails(flag));
@@ -1153,8 +1160,18 @@ impl Checks {
             let at = issue[*field].as_str().and_then(since::instant).ok_or_else(|| {
                 format!("an issue's {field} is not a date-time with its zone, so {flag} cannot be checked")
             })?;
-            if at < *from && fit == Fit::Fits {
-                fit = Fit::Early(flag, at + 1 >= *from);
+            // a date-time: Redmine compares to the second (`> at - 1s`) a time it may keep finer
+            // than it writes
+            let floor = if by_day {
+                earliest_by_day(*from)
+            } else {
+                from - 1
+            };
+            if at < floor {
+                return Ok(Fit::Fails(flag));
+            }
+            if at < *from && by_day && fit == Fit::Fits {
+                fit = Fit::Early(flag);
             }
         }
         Ok(fit)
@@ -1439,18 +1456,15 @@ impl Redmine {
         let mut early = 0;
         for issue in issues {
             let fit = checks
-                .of(&issue)
+                .of(&issue, by_day)
                 .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{}: {e}", r.host())))?;
             let scope = r.scope_of_issue(&issue).await?;
             match fit {
-                Fit::Fits | Fit::Early(_, true) if !by_day => {
-                    items.push(item(scope, listed(&issue)))
-                }
                 Fit::Fits => items.push(item(scope, listed(&issue))),
                 // asked by the day: one changed earlier that day is left out, and counted when
                 // it is in the target (the target's leaving out is not counted)
-                Fit::Early(..) if by_day => early += usize::from(r.admit(&scope, "").is_ok()),
-                Fit::Early(flag, _) | Fit::Fails(flag) => return Err(ignored(r, flag)),
+                Fit::Early(_) => early += usize::from(r.admit(&scope, "").is_ok()),
+                Fit::Fails(flag) => return Err(ignored(r, flag)),
             }
         }
         let mut notes = Vec::new();
@@ -2373,7 +2387,7 @@ mod tests {
             "parent": {"id": 14}, "due_date": "2026-11-30", "updated_on": "2026-12-01T10:00:00Z",
             "created_on": "2026-11-20T00:00:00.000+09:00"});
         let at = since::parse("2026-12-01", 2_000_000_000).unwrap();
-        let fits = |c: Checks| c.of(&issue).unwrap();
+        let fits = |c: Checks| c.of(&issue, false).unwrap();
         let none = recent(None, vec![]);
         // me: also the account's groups in Redmine, so not checked
         assert_eq!(
@@ -2436,13 +2450,13 @@ mod tests {
         closed["status"]["is_closed"] = json!(true);
         assert_eq!(
             checks_of("open", &none, &[], None, None)
-                .of(&closed)
+                .of(&closed, false)
                 .unwrap(),
             Fit::Fails("--status")
         );
         assert_eq!(
             checks_of("closed", &none, &[], None, None)
-                .of(&closed)
+                .of(&closed, false)
                 .unwrap(),
             Fit::Fits
         );
@@ -2459,41 +2473,36 @@ mod tests {
         undue["due_date"] = Value::Null;
         assert_eq!(
             checks_of("*", &none, &[], Some("2026-11-30".into()), None)
-                .of(&undue)
+                .of(&undue, false)
                 .unwrap(),
             Fit::Fails("--due")
         );
-        // times as instants, in any zone and with a fraction; an earlier one is early, within a
-        // second as Redmine compares
+        // times as instants, in any zone and with a fraction (created: 2026-11-19T15:00:00Z);
+        // as a date-time, within a second as Redmine compares
+        let c0 = at - 86_400 * 11 - 9 * 3_600;
+        let created = |from: i64, by_day: bool| {
+            checks_of("*", &recent(Some(at), vec![]), &[], None, Some(from))
+                .of(&issue, by_day)
+                .unwrap()
+        };
+        assert_eq!(created(c0, false), Fit::Fits);
+        assert_eq!(created(c0 + 1, false), Fit::Fits);
+        assert_eq!(created(c0 + 2, false), Fit::Fails("--created-since"));
+        // by the day: early on a day Redmine may have read as the one asked; before any such
+        // day, Redmine ignored the date
+        assert_eq!(created(c0 + 2, true), Fit::Early("--created-since"));
         assert_eq!(
-            fits(checks_of(
-                "*",
-                &recent(Some(at), vec![]),
-                &[],
-                None,
-                Some(at - 86_400 * 11 - 9 * 3_600)
-            )),
-            Fit::Fits
+            created(c0 + 30 * 3_600, true),
+            Fit::Early("--created-since")
         );
         assert_eq!(
-            fits(checks_of(
-                "*",
-                &none,
-                &[],
-                None,
-                Some(at - 86_400 * 11 - 9 * 3_600 + 1)
-            )),
-            Fit::Early("--created-since", true)
+            created(c0 + 51 * 3_600, true),
+            Fit::Fails("--created-since")
         );
+        // asked from 2026-11-30, which starts at 2026-11-29T10:00Z in UTC+14
         assert_eq!(
-            fits(checks_of(
-                "*",
-                &none,
-                &[],
-                None,
-                Some(at - 86_400 * 11 - 9 * 3_600 + 2)
-            )),
-            Fit::Early("--created-since", false)
+            earliest_by_day(since::parse("2026-12-01", 2_000_000_000).unwrap()),
+            since::parse("2026-11-29T10:00Z", 2_000_000_000).unwrap()
         );
         // a filter that fails wins over an early time
         assert_eq!(
@@ -2509,7 +2518,7 @@ mod tests {
         let mut odd = issue.clone();
         odd["updated_on"] = json!("2026/12/01 10:00:00 +0900");
         assert!(checks_of("*", &recent(Some(at), vec![]), &[], None, None)
-            .of(&odd)
+            .of(&odd, false)
             .is_err());
     }
 

@@ -138,6 +138,8 @@ struct Mock {
     ja: bool,
     /// #905: an older Redmine that ignores `parent_id`
     ignores_parent: bool,
+    /// #905: a Redmine that takes `updated_on` / `created_on` and ignores it
+    ignores_dates: bool,
 }
 
 /// #676: two trackers whose names differ only in case, as an instance may have
@@ -472,10 +474,11 @@ impl Mock {
                     })
                     // #673: `>=<RFC 3339 UTC>` compares as text
                     .filter(|(_, i)| {
-                        q.get("updated_on").is_none_or(|u| {
-                            let from = u.strip_prefix(">=").expect("updated_on is >=…");
-                            i["updated_on"].as_str().unwrap() >= from
-                        })
+                        self.ignores_dates
+                            || q.get("updated_on").is_none_or(|u| {
+                                let from = u.strip_prefix(">=").expect("updated_on is >=…");
+                                i["updated_on"].as_str().unwrap() >= from
+                            })
                     })
                     .filter(|(_, i)| {
                         Self::user_matches(q.get("assigned_to_id"), &i["assigned_to_id"])
@@ -2950,6 +2953,22 @@ async fn an_older_redmine_is_asked_by_the_day_and_the_rest_trimmed() {
             "{out}"
         );
         assert!(listing_queries(&r)[3].contains("updated_on=%3E%3D2026-11-30&"));
+        // with --json, the note is the message, beside the items
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[&list[..], &["--since", "2026-12-01", "--json"]].concat(),
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["items"][0]["id"], 10, "{out}");
+        assert!(
+            v["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("this Redmine filters by date only"),
+            "{out}"
+        );
 
         // --created-since too, paged: asked from 2026-11-25, Redmine answers 202 then 201 (the
         // 25th, 00:00), which is left out; more is judged from what Redmine answered
@@ -2994,6 +3013,39 @@ async fn an_older_redmine_is_asked_by_the_day_and_the_rest_trimmed() {
             "{out}"
         );
     }
+}
+
+/// #905: a Redmine that takes the date but ignores it answers issues from before any zone's
+/// reading of the day: refused, not trimmed page after page.
+#[tokio::test]
+async fn a_redmine_that_ignores_the_date_is_refused() {
+    let r = start().await;
+    {
+        let mut m = r.mock.lock().unwrap();
+        m.dates_by_day = true;
+        m.ignores_dates = true;
+    }
+    let cli = cli_for(&r).await;
+    // 14 (2026-11-30T23:59:59Z) alone could be the day before: left out
+    add_to_ops(&r, 0);
+    let list = [
+        "redmine",
+        "issue",
+        "list",
+        "--target",
+        "ops",
+        "--since",
+        "2026-12-01",
+    ];
+    let (code, out, err) = sgw_agent(&cli, &list).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("(no results)\n"), "{out}");
+    // 100 (2026-11-01): no day Redmine could have read
+    add_to_ops(&r, 1);
+    let (code, out, err) = sgw_agent(&cli, &list).await;
+    assert_ne!(code, 0, "{out}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("does not filter by --since"), "{err}");
 }
 
 /// #905: a Redmine that takes neither a date-time nor a date: the listing is refused with
