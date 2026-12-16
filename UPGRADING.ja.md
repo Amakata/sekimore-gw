@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.5 -->
+<!-- reviewed-up-to: 0.3.6 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -76,7 +76,8 @@
 | 0.3.2-beta.13 | 下の 0.3.2-beta.14。**`relay.project.permissions` に無いサイドカーの操作を書いているときだけ: 先に `sgw check` を実行する** |
 | 0.3.2-beta.14 – 0.3.2-beta.17 | なし。`sgw update --apply`（変更は下の 0.3.2 の節にある） |
 | 0.3.2-beta.18 | なし。0.3.2 は 0.3.2-beta.18 の版番号を正式なものにしただけ。`sgw update --apply` |
-| 0.3.2 – 0.3.4 | 下の 0.3.5。**端末なしで `sgw update --apply` を実行するスクリプトがあるときだけ**。なければ何もしない: `sgw update --apply` |
+| 0.3.2 – 0.3.4 | 下の 0.3.5。**端末なしで `sgw update --apply` を実行するスクリプトがあるときだけ**。なければ何もしない: `sgw update --apply`。そのあと下の行 |
+| 0.3.5 | 下の 0.3.6。**新しい Redmine の権限やオプションを使うとき、または端末なしで `sgw update --apply` を実行するスクリプトがあるときだけ**。なければ何もしない: `sgw update --apply` |
 | 0.3.1、または 0.2.x から 0.3.2 以降へ | 下の 0.3.2。**全員: `sgw update --migrate`、次に `--migrate --apply`（求められたら `--take-mine`）、次に `sgw update --apply --force`、最後に Rebuild Container** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
@@ -1555,3 +1556,11 @@ sgw のサイドカーの変更すべて、ほかのサービスではプロジ�
 - 端末の有無にかかわらず、記録先が他のプロジェクトのデータ volume だったとき。exit 1 になり、volume の名前を出す
 
 スクリプトは、承認の内容を読んだうえで `--approve` と `--approve-config` を渡す（`sgw update` が見せる）か、一度端末で実行する。`config.yml` が空（`{}`、`---`、コメントだけ）のプロジェクトは何も求めず、変わらない。
+
+## 0.3.6 Redmine の作業時間の権限、Basic 認証のオプション、プラグインの確認
+
+**新しいものを使うとき、または端末なしで `sgw update --apply` を実行するスクリプトがあるときだけ。** 今の `config.yml` の意味は変わらない。
+
+- **Redmine の新しい権限 `time_read` と `time_log`。** `time_read` は `time list` / `time show` / `time summary`、`time_log` は `time log` / `time update` を許す。既存の権限（`read`、`write` など）はどちらも含まず、互いにも含まない。時間を読み、記録もするターゲットには両方を書く。ないと `time` コマンドは断られる。
+- **新しい資格情報オプション `basic_username` / `basic_password`**（`relay.sidecars.<name>.credentials`）。HTTP Basic 認証を求めるリバースプロキシの裏のサービス用。両方書くか両方書かない。`sgw login` が尋ねる。そのインスタンスのホストにだけ送る。**Jira と Confluence は受け付けず**、設定の読み込みで断る。両方とも自分の資格情報が `Authorization` ヘッダを使うため。
+- **`sgw update --apply` が、`sgw.toml` に書かれたプラグインをこのホストに入れるか尋ねるようになった**（`sgw plugin install` と同じ）。yes なら restart と verify が同じ集合を承認する。no、または端末なしなら何も入れず、入れるコマンドを表示する。この変更の前に求めた `--approve` のハッシュを使うスクリプトは、`sgw update` を読み直す: yes は承認する集合を変える。

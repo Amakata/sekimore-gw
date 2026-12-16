@@ -11,6 +11,20 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.6（2026-12-16）
+
+0.3 系列のパッチリリース。上げるときに変えるものはない: `sgw update --apply`。Redmine サイドカーが作業時間の読み書きと、HTTP Basic 認証の裏にあるサイトに対応する。`sgw update --apply` は `sgw.toml` のプラグインを入れるか尋ねる。新しいオプションは UPGRADING（0.3.6）を参照。
+
+### Fix
+
+- Redmine: date-time の絞り込みを断る古い Redmine には `updated_on` / `created_on` を日単位で尋ね、Redmine が無視した絞り込みは、絞られていない答えを返さず断る (#907)
+- `sgw update --apply` の承認が二度に分かれなくなった: `sgw.toml` のプラグインをここで入れるか尋ね、`sgw restart` と `sgw verify` が同じ集合を承認する (#909)
+
+### Enhancement
+
+- 組み込みサイドカーに `credentials.basic_username` / `basic_password`: HTTP Basic 認証を求めるプロキシの裏のサービス用。Jira と Confluence は受け付けない (#904)
+- Redmine の `time list` / `show` / `summary`（権限 `time_read`）と `time log` / `update`（権限 `time_log`）。`meta --kind activity` で作業分類を一覧 (#906)
+
 ## 0.3.5（2026-12-16）
 
 0.3 系列のパッチリリース。新しいホストで `sgw update --apply` が承認を記録するようになり、初回起動から承認した設定で動く。端末なしで `sgw update --apply` を実行するスクリプトは exit 1 になることがある: UPGRADING の 0.3.5 を参照。
