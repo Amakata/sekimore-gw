@@ -12,6 +12,16 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.5 (2026-12-16)
+
+A patch release of the 0.3 line. `sgw update --apply` on a new host now records the approvals, so the first start runs the approved configuration. A script that runs `sgw update --apply` without a terminal may now exit 1: see UPGRADING (0.3.5).
+
+### Fix
+
+- `sgw update --apply` on a new host makes the gateway's data volume and records the compose and `config.yml` approvals in it, so the first start runs them and `sgw restart` asks nothing more; a run that stops records nothing (#900)
+- `sgw update --apply` with current files now runs the approval check when the data volume is missing or `config.yml` asks for something never approved; without a terminal and without `--approve` it exits 1 (#900)
+- `sgw update` says when this host has approved no configuration yet, and `--apply` exits 1 when a record meets a volume of another project (#900)
+
 ## 0.3.4 (2026-12-15)
 
 A patch release of the 0.3 line. Nothing to change when you upgrade: `sgw update --apply`. A sidecar only some people use can now say `optional: true`.

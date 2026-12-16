@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.4 -->
+<!-- reviewed-up-to: 0.3.5 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -77,8 +77,8 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.2-beta.13 | [0.3.2-beta.14](#032-beta14-an-unknown-action-in-a-project-wide-sidecar-key-is-refused-prerelease), **only if `relay.project.permissions` names a sidecar action that does not exist: run `sgw check` first** |
 | 0.3.2-beta.14 – 0.3.2-beta.17 | Nothing: `sgw update --apply` (they are in the 0.3.2 section below) |
 | 0.3.2-beta.18 | Nothing: 0.3.2 is 0.3.2-beta.18 with its final version number. `sgw update --apply` |
-| 0.3.2 – 0.3.3 | Nothing: 0.3.3 is a fix. `sgw update --apply` |
-| 0.3.1, or 0.2.x moving to 0.3.2 or 0.3.3 | [0.3.2](#032-from-031-or-02x), **everyone: `sgw update --migrate`, then `--migrate --apply` (`--take-mine` when asked), then `sgw update --apply --force`, then Rebuild Container** |
+| 0.3.2 – 0.3.4 | [0.3.5](#035-the-first-start-on-a-new-host-runs-the-approved-configuration), **only if a script runs `sgw update --apply` without a terminal**; otherwise nothing: `sgw update --apply` |
+| 0.3.1, or 0.2.x moving to 0.3.2 or later | [0.3.2](#032-from-031-or-02x), **everyone: `sgw update --migrate`, then `--migrate --apply` (`--take-mine` when asked), then `sgw update --apply --force`, then Rebuild Container** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1676,3 +1676,16 @@ In order. A 0.2.x project moves to 0.3 first ([From 0.2 to 0.3](#from-02-to-03):
 6. Rebuild Container, then `sgw verify`; commit the new files (`git add -A`)
 
 Use `sgw update --notes --since <your version>` to read the sections the move crosses. A 0.3.2-beta.N project needs none of this: `sgw update --apply`, then Rebuild Container.
+
+## 0.3.5 the first start on a new host runs the approved configuration
+
+**Only if a script runs `sgw update --apply` without a terminal.** Typing it yourself changes nothing you do: on a new host the first `y` is now recorded, and `sgw restart` after Reopen in Container is no longer needed.
+
+`sgw update --apply` now checks the approvals even when sgw's files are current, when the gateway's data volume the next start mounts is missing, or `config.yml` asks for something this host has never approved. Without a terminal and without `--approve` / `--approve-config`, it exits 1 with `Approve them with …` where it used to say everything was current. This happens:
+
+- on a new host (`sgw init`, then `sgw update --apply`), and after the data volume was removed, when there is something to approve;
+- when the host's record cannot be read (Keychain not answering, a rolled-back record) and `config.yml` asks for something: what the gateway runs is not trusted, so it is asked;
+- when `config.yml` asks for something and the volume holds no configuration (an earlier record failed, or nothing was ever approved on this gateway);
+- with or without a terminal, when a record meets a data volume of another project: it exits 1 and names the volume.
+
+For a script: pass `--approve` and `--approve-config` after you have read what they approve (`sgw update` shows it), or run it once on a terminal. A project whose `config.yml` is empty (`{}`, `---`, comments only) asks for nothing and is unchanged.
