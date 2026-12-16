@@ -935,6 +935,9 @@ pub enum Files<'a> {
         gw: &'a str,
         base: &'a str,
         debian: Option<&'a str>,
+        /// #899: `sgw update` without --apply: read only, nothing recorded on the host (not the
+        /// project's name, not a key)
+        dry: bool,
     },
 }
 
@@ -954,6 +957,75 @@ pub struct Checked {
     pub proj: String,
     /// The repository of each service of sgw's own that runs an image
     pub sgw_images: BTreeMap<String, String>,
+    /// #899: read for `update --apply` (`Files::Next`): what the next start uses. Only then is
+    /// a data volume that is not there made, to record an approval in
+    pub next: bool,
+    /// #899: the gateway's data volume as the next start's files define it, for making it as
+    /// compose would. None when the next start mounts another volume at the gateway's /data
+    /// (the project's files renamed it): the approvals' volume is then not made
+    pub volume_def: Option<VolumeDef>,
+    /// #899: `Files::Next` only: docker said the volume was not there when this was checked. One
+    /// there afterwards must be this project's (made by this run, or refused)
+    pub volume_missing: bool,
+}
+
+/// #899: a named volume as compose defines it: what `docker volume create` is given for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VolumeDef {
+    /// Its key under `volumes:` (compose's `com.docker.compose.volume` label)
+    pub key: String,
+    pub driver: Option<String>,
+    pub driver_opts: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, String>,
+}
+
+/// #899: the definition of the volume named `name` in `cfg` (`docker compose config --format
+/// json`): the entry whose name it is. None when no entry names it.
+fn volume_def(cfg: &Value, name: &str) -> Option<VolumeDef> {
+    let vols = cfg.get("volumes").and_then(Value::as_object)?;
+    let (key, def) = vols.iter().find(|(k, _)| volume_name(cfg, k) == name)?;
+    // compose never makes an external volume: neither does sgw
+    if def
+        .get("external")
+        .is_some_and(|e| e.as_bool() == Some(true) || e.is_object())
+    {
+        return None;
+    }
+    let strings = |field: &str| -> BTreeMap<String, String> {
+        match def.get(field) {
+            Some(Value::Object(m)) => m
+                .iter()
+                .map(|(k, v)| {
+                    let v = match v {
+                        Value::String(s) => s.clone(),
+                        Value::Null => String::new(),
+                        other => other.to_string(),
+                    };
+                    (k.clone(), v)
+                })
+                .collect(),
+            // the list form (`- key=value`): compose's JSON gives a map, read both all the same
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|kv| match kv.split_once('=') {
+                    Some((k, v)) => (k.to_string(), v.to_string()),
+                    None => (kv.to_string(), String::new()),
+                })
+                .collect(),
+            _ => BTreeMap::new(),
+        }
+    };
+    Some(VolumeDef {
+        key: key.clone(),
+        driver: def
+            .get("driver")
+            .and_then(Value::as_str)
+            .filter(|d| !d.is_empty())
+            .map(str::to_string),
+        driver_opts: strings("driver_opts"),
+        labels: strings("labels"),
+    })
 }
 
 /// The `DEVCONTAINER_ID` in an env file's text (the last one, unquoted).
@@ -977,6 +1049,7 @@ fn devcontainer_id(
     project: &Project,
     env_file: Option<&str>,
     gateway: Option<&str>,
+    dry: bool,
 ) -> anyhow::Result<Option<String>> {
     if let Some(id) = super::hostkey::load_record(&project.root).and_then(|r| r.devcontainer_id) {
         return Ok(Some(id));
@@ -987,6 +1060,10 @@ fn devcontainer_id(
     let id = std::fs::read_to_string(&path)
         .ok()
         .and_then(|t| devcontainer_id_in(&t));
+    // a dry run records nothing: its refusals are the next real run's
+    if dry {
+        return Ok(id);
+    }
     if let Some(id) = &id {
         // from the check to the record, no init on this host gives the name out
         let _lock = super::hostkey::lock_records(&project.root)?;
@@ -1156,6 +1233,38 @@ impl std::fmt::Display for ComposeUnread {
 
 impl std::error::Error for ComposeUnread {}
 
+/// #899: the gateway's data volume was not there when checked, and the one there at the record
+/// is not labelled as this compose project's: something else made it. Nothing is recorded in it.
+#[derive(Debug)]
+pub struct VolumeNotOurs {
+    pub volume: String,
+    pub project: String,
+}
+
+impl std::fmt::Display for VolumeNotOurs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&tf(
+            "sgw.approvals.volume_not_ours",
+            &[("volume", &self.volume), ("project", &self.project)],
+        ))
+    }
+}
+
+impl std::error::Error for VolumeNotOurs {}
+
+/// #899: the gateway's data volume is not there (docker said so: not a daemon that does not
+/// answer). It holds no approval; `update --apply` makes it before it records one.
+#[derive(Debug)]
+pub struct NoVolume(pub String);
+
+impl std::fmt::Display for NoVolume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&tf("sgw.approvals.no_volume", &[("volume", &self.0)]))
+    }
+}
+
+impl std::error::Error for NoVolume {}
+
 /// The settings that weaken isolation in `files`, against sgw's own files.
 pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result<Checked> {
     let (proj, dir, mut merged, env_file, (gw, base, debian), gateway) = match files {
@@ -1197,7 +1306,9 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
                 Some(sf.gateway),
             )
         }
-        Files::Next { gw, base, debian } => (
+        Files::Next {
+            gw, base, debian, ..
+        } => (
             project.compose_project_name(),
             project.compose_dir.clone(),
             Vec::new(),
@@ -1216,6 +1327,7 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
     let scratch = super::migrate::trial_dir()?;
     let result = (|| -> anyhow::Result<Checked> {
         let next = matches!(files, Files::Next { .. });
+        let dry = matches!(files, Files::Next { dry: true, .. });
         let mut baseline_files = Vec::new();
         let mut sgw_texts: Vec<String> = Vec::new();
         // #780: the stack's files are compared with the template sgw wrote here (this host's
@@ -1348,7 +1460,13 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             .filter(|n| !in_env.contains(n) || std::env::var_os(n).is_some())
             .collect();
         // sgw's own files with no variable of the project's but the id its volumes are named by
-        let id = devcontainer_id(docker, project, env_file.as_deref(), gateway.as_deref())?;
+        let id = devcontainer_id(
+            docker,
+            project,
+            env_file.as_deref(),
+            gateway.as_deref(),
+            dry,
+        )?;
         let base_env = scratch.join(".sgw-baseline.env");
         let env_text = id
             .map(|i| format!("DEVCONTAINER_ID={i}\n"))
@@ -1368,6 +1486,17 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             })
             .map_err(|e| anyhow::Error::new(ComposeUnread(format!("{e:#}"))))?;
         let (volume, image) = approvals_home(&b);
+        // #899: as the next start makes it: the project's files may define it (approved with
+        // the rest of the settings: a gateway volume is one of them). Only when the next start
+        // mounts it at the gateway's /data: one it would not mount is not made
+        let volume_def = volume
+            .as_deref()
+            .filter(|v| approvals_home(&m).0.as_deref() == Some(*v))
+            .and_then(|v| volume_def(&m, v));
+        let volume_missing = next
+            && volume
+                .as_deref()
+                .is_some_and(|v| matches!(volume_there(docker, v), Ok(false)));
         let sgw_images: BTreeMap<String, String> = b
             .get("services")
             .and_then(Value::as_object)
@@ -1379,7 +1508,7 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
                 Some((name.clone(), image.to_string()))
             })
             .collect();
-        let key = super::hostkey::key(&project.root, true)?;
+        let key = super::hostkey::key(&project.root, !dry)?;
         let hide = |v: &str| key.as_ref().map(|k| k.tag(v)).unwrap_or_default();
         let ctx = Ctx {
             baseline_services: b
@@ -1404,6 +1533,9 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             root: project.root.clone(),
             proj: proj.clone(),
             sgw_images,
+            next,
+            volume_def,
+            volume_missing,
         })
     })();
     let _ = std::fs::remove_dir_all(&scratch);
@@ -1414,8 +1546,10 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
 
 /// `sekimore-relay approvals <args…> --db …` in a container of sgw's own: the baseline's image,
 /// by the digest its registry gave it (never one built or tagged on this host under its name),
-/// no network, no environment from the project, and only the baseline's /data volume. A volume that is not there holds no
-/// approval and is not created by asking (Compose would warn about it on every start).
+/// no network, no environment from the project, and only the baseline's /data volume. A volume
+/// that is not there holds no approval ([`NoVolume`]) and is never made by `docker run` (it
+/// would be unlabelled, and Compose would warn about it on every start): #899 `update --apply`
+/// makes it first, as compose would ([`ensure_volume`]).
 fn oneshot(
     c: &Checked,
     docker: &Docker,
@@ -1437,18 +1571,8 @@ pub(super) fn oneshot_sub(
     let (Some(volume), Some(image)) = (&c.volume, &c.image) else {
         bail!("sgw's own compose gives the gateway no /data volume")
     };
-    let probe = docker.run_capture(
-        &[
-            "volume".into(),
-            "inspect".into(),
-            "--format".into(),
-            "{{.Name}}".into(),
-            volume.clone(),
-        ],
-        None,
-    )?;
-    if probe.code != 0 {
-        bail!(tf("sgw.approvals.no_volume", &[("volume", volume)]));
+    if !volume_there(docker, volume)? {
+        return Err(anyhow::Error::new(NoVolume(volume.clone())));
     }
     let pinned = pinned_image(docker, image)?;
     let mut argv: Vec<String> = vec!["run".into(), "--rm".into()];
@@ -1496,6 +1620,164 @@ pub(super) fn oneshot_sub(
         );
     }
     Ok(out.stdout)
+}
+
+/// #899: whether the volume is there: false only when docker says it has none; a daemon that
+/// does not answer is its error, not a volume missing.
+fn volume_there(docker: &Docker, volume: &str) -> anyhow::Result<bool> {
+    let probe = docker.run_capture(
+        &[
+            "volume".into(),
+            "inspect".into(),
+            "--format".into(),
+            "{{.Name}}".into(),
+            volume.to_string(),
+        ],
+        None,
+    )?;
+    if probe.code == 0 {
+        return Ok(true);
+    }
+    if said_no_such_volume(&probe.stderr) {
+        return Ok(false);
+    }
+    let why = probe.stderr.lines().last().unwrap_or_default().trim();
+    bail!("docker volume inspect {volume}: {why}")
+}
+
+/// Docker's answer for a volume it does not have (`Error response from daemon: get v: no such
+/// volume`; older: `Error: No such volume: v`).
+fn said_no_such_volume(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("no such volume")
+}
+
+/// The labels compose gives a volume it makes for project `proj`, over the definition's own:
+/// its project and key, and the version of compose (left out when compose does not say).
+/// Not the config hash newer composes add: without it compose takes the volume as it is.
+fn compose_volume_labels(
+    def: &VolumeDef,
+    proj: &str,
+    compose_version: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut labels = def.labels.clone();
+    labels.insert(super::volumes::PROJECT_LABEL.to_string(), proj.to_string());
+    labels.insert("com.docker.compose.volume".to_string(), def.key.clone());
+    if let Some(v) = compose_version.filter(|v| !v.is_empty()) {
+        labels.insert("com.docker.compose.version".to_string(), v.to_string());
+    }
+    labels
+}
+
+/// `docker volume create` for `name` as compose would make it for project `proj`.
+fn volume_create_args(
+    name: &str,
+    def: &VolumeDef,
+    proj: &str,
+    compose_version: Option<&str>,
+) -> Vec<String> {
+    let mut argv: Vec<String> = vec!["volume".into(), "create".into()];
+    if let Some(d) = &def.driver {
+        argv.extend(["--driver".to_string(), d.clone()]);
+    }
+    for (k, v) in &def.driver_opts {
+        argv.extend(["--opt".to_string(), format!("{k}={v}")]);
+    }
+    for (k, v) in compose_volume_labels(def, proj, compose_version) {
+        argv.extend(["--label".to_string(), format!("{k}={v}")]);
+    }
+    argv.push(name.to_string());
+    argv
+}
+
+/// #899: before `update --apply` records an approval: the gateway's data volume, made when it
+/// is not there, with the name, driver and labels compose gives it at the first start, so the
+/// approval is in it then. Only for `Files::Next`, after the person said yes, and only the
+/// volume the next start mounts at the gateway's /data. A volume that is there is used as
+/// before, whoever made it (the first start's checks are #776's and #812's); one made by another
+/// between the probe and the create (`docker volume create` takes an existing one silently) is
+/// found by its labels and refused, as is one made between the check and the record.
+pub(super) fn ensure_volume(c: &Checked, docker: &Docker) -> anyhow::Result<()> {
+    if !c.next {
+        return Ok(());
+    }
+    let Some(volume) = &c.volume else {
+        return Ok(());
+    };
+    let not_ours = || {
+        anyhow::Error::new(VolumeNotOurs {
+            volume: volume.clone(),
+            project: c.proj.clone(),
+        })
+    };
+    let ours = || super::volumes::owner(docker, volume).as_deref() == Some(c.proj.as_str());
+    if volume_there(docker, volume)? {
+        // not there when checked: made since, by this run (labelled as this project's) or by
+        // something else, which is refused
+        if c.volume_missing && !ours() {
+            return Err(not_ours());
+        }
+        return Ok(());
+    }
+    let Some(def) = &c.volume_def else {
+        return Err(anyhow::Error::new(NoVolume(volume.clone())));
+    };
+    // the one-shot that records needs the gateway's image: a volume is not made for a record
+    // that cannot be written (offline, the image not on this host)
+    if let Some(image) = &c.image {
+        pinned_image(docker, image)?;
+    }
+    let version = docker
+        .run_capture(
+            &["compose".into(), "version".into(), "--short".into()],
+            None,
+        )
+        .ok()
+        .filter(|o| o.code == 0)
+        .map(|o| o.stdout.trim().to_string());
+    let made = docker.run_capture(
+        &volume_create_args(volume, def, &c.proj, version.as_deref()),
+        None,
+    )?;
+    if made.code != 0 {
+        bail!(
+            "docker volume create {volume}: {}",
+            made.stderr.lines().last().unwrap_or_default().trim()
+        );
+    }
+    if !ours() {
+        return Err(not_ours());
+    }
+    println!("{}", tf("sgw.approvals.volume_made", &[("volume", volume)]));
+    Ok(())
+}
+
+/// #899: with sgw's files current, whether `update --apply` still has the first start's
+/// approvals to ask for: the data volume the next start mounts would be made (it is sgw's to
+/// make, and not there yet), or config.yml asks for a configuration this host approved none of
+/// (#820's record). `sgw update` asks the same with `dry`. False when the check cannot be made
+/// (docker not answering): the files are said current, as before.
+pub(super) fn first_start_pending(docker: &Docker, project: &Project, files: Files) -> bool {
+    let Ok(c) = check(docker, project, files) else {
+        return false;
+    };
+    if c.volume_def.is_none() {
+        return false;
+    }
+    c.volume_missing || config_unapproved(project)
+}
+
+/// #899: config.yml asks for a configuration (one the gateway would run: not empty, `{}` or
+/// comments; one it would refuse counts, the gate says why), and this host's record of the
+/// project names none it approved.
+fn config_unapproved(project: &Project) -> bool {
+    let requested = super::config_gate::read_request(project).map_or(true, |t| {
+        crate::config_diff::diff(None, &t, &|_| String::new()).map_or(true, |l| !l.is_empty())
+    });
+    requested
+        && !matches!(
+            super::hostkey::record_state(&project.root),
+            super::hostkey::RecordState::Good(r) if r.config.is_some()
+        )
 }
 
 /// `image` (a name or an id) as `<repo>@sha256:…`: the digest the registry of `repo` gave it on
@@ -1650,6 +1932,7 @@ fn passwd_name() -> Option<String> {
 /// "recorded" is said only of an approval that will be found.
 fn record(c: &Checked, docker: &Docker, project: &str) -> anyhow::Result<()> {
     let key = super::hostkey::key(&c.root, true)?.context("no key")?;
+    ensure_volume(c, docker)?;
     let mac = super::hostkey::approval_mac(&key, &c.root, &c.unsafe_.hash);
     let settings = serde_json::to_string(&c.unsafe_.lines)?;
     let by = who();
@@ -1716,6 +1999,9 @@ pub struct Gate<'a> {
     pub approve_config: Option<&'a str>,
     /// #793: set when this run recorded a new configuration: the gateway must restart to run it
     pub config_changed: std::cell::Cell<bool>,
+    /// #899: the data volume this run would have recorded in was another's (`VolumeNotOurs`):
+    /// its name. The command ends in failure, though it went on
+    pub refused_volume: std::cell::RefCell<Option<String>>,
 }
 
 /// The command line this sgw was run with, as a person would type it again, without an
@@ -1847,34 +2133,74 @@ impl Gate<'_> {
                 return Ok(Verdict::Stop(1));
             }
         }
-        let v = self.decide(c.clone());
+        let (v, record_later) = self.decide(c.clone());
         if !matches!(v, Verdict::Go(_)) {
             return Ok(v);
         }
         // #793: then the configuration: config.yml against the one the gateway runs
-        match super::config_gate::before(self, &c)? {
-            super::config_gate::Outcome::Same => Ok(v),
+        let v = match super::config_gate::before(self, &c)? {
+            super::config_gate::Outcome::Same => v,
             super::config_gate::Outcome::Recorded => {
                 self.config_changed.set(true);
-                Ok(v)
+                v
             }
-            super::config_gate::Outcome::Stop(code) => Ok(Verdict::Stop(code)),
+            super::config_gate::Outcome::Stop(code) => return Ok(Verdict::Stop(code)),
+        };
+        // #899: update --apply records the compose approval once config.yml went through too: a
+        // run that stops records nothing (and makes no data volume), as it says
+        if record_later {
+            self.record_and_say(&c);
+        }
+        Ok(v)
+    }
+
+    /// Records the approval of `c`'s settings, and says how that went. The run goes on as
+    /// approved either way; one not recorded is asked again next time.
+    fn record_and_say(&self, c: &Checked) {
+        let u = &c.unsafe_;
+        let done = record(c, self.docker, &self.project_name());
+        if let Err(e) = &done {
+            self.note_refused(e);
+        }
+        match done {
+            Ok(()) => println!("{}", tf("sgw.approvals.recorded", &[("hash", u.short())])),
+            Err(e) if e.downcast_ref::<TooOld>().is_some() => {
+                eprintln!("{}", tf("sgw.approvals.once", &[("hash", u.short())]))
+            }
+            Err(e) => eprintln!(
+                "{}",
+                tf(
+                    "sgw.approvals.record_failed",
+                    &[("error", &format!("{e:#}"))]
+                )
+            ),
         }
     }
 
-    fn decide(&self, c: Checked) -> Verdict {
+    /// #899: keeps the volume a record found another's, for the command to fail on.
+    pub(super) fn note_refused(&self, e: &anyhow::Error) {
+        if let Some(r) = e.downcast_ref::<VolumeNotOurs>() {
+            *self.refused_volume.borrow_mut() = Some(r.volume.clone());
+        }
+    }
+
+    /// The verdict, and whether the approval is still to be recorded (by `before`, once the
+    /// configuration went through: `update --apply` only).
+    fn decide(&self, c: Checked) -> (Verdict, bool) {
         let project = self.project_name();
         observe(&c, self.docker, &project);
         let u = &c.unsafe_;
         if u.lines.is_empty() || self.preapproved == Some(u.hash.as_str()) {
-            return Verdict::Go(u.hash.clone());
+            return (Verdict::Go(u.hash.clone()), false);
         }
         match approved(&c, self.docker) {
             Ok(set) if set.contains(&u.hash) => {
                 println!("{}", tf("sgw.approvals.approved", &[("hash", u.short())]));
-                return Verdict::Go(u.hash.clone());
+                return (Verdict::Go(u.hash.clone()), false);
             }
             Ok(_) => {}
+            // #899: no data volume before the first start: nothing approved, nothing to say
+            Err(e) if c.next && e.downcast_ref::<NoVolume>().is_some() => {}
             Err(e) => match e.downcast_ref::<TooOld>() {
                 Some(old) => eprintln!("{old}"),
                 None => eprintln!(
@@ -1894,7 +2220,7 @@ impl Gate<'_> {
                     )
                 );
                 eprintln!("{}", self.how(u));
-                return Verdict::Stop(1);
+                return (Verdict::Stop(1), false);
             }
             self.print_diff(u, false);
         } else if !self.no_tty && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
@@ -1902,30 +2228,20 @@ impl Gate<'_> {
             self.print_diff(u, false);
             if !ask(&tf("sgw.approvals.ask", &[("project", &project)])) {
                 eprintln!("{}", t("sgw.approvals.declined"));
-                return Verdict::Stop(1);
+                return (Verdict::Stop(1), false);
             }
         } else {
             self.print_diff(u, true);
             eprintln!("{}", self.how(u));
-            return Verdict::Stop(1);
+            return (Verdict::Stop(1), false);
         }
-        match record(&c, self.docker, &project) {
-            Ok(()) => println!("{}", tf("sgw.approvals.recorded", &[("hash", u.short())])),
-            // this run goes on, as approved; the next asks again
-            Err(e) if e.downcast_ref::<TooOld>().is_some() => {
-                eprintln!("{}", tf("sgw.approvals.once", &[("hash", u.short())]))
-            }
-            Err(e) => eprintln!(
-                "{}",
-                tf(
-                    "sgw.approvals.record_failed",
-                    &[("error", &format!("{e:#}"))]
-                )
-            ),
+        // update --apply: once config.yml went through too (`before`)
+        if !c.next {
+            self.record_and_say(&c);
         }
         // the files could have changed while the person read them
         match check(self.docker, self.project, self.files) {
-            Ok(again) if again.unsafe_.hash == u.hash => Verdict::Go(u.hash.clone()),
+            Ok(again) if again.unsafe_.hash == u.hash => (Verdict::Go(u.hash.clone()), c.next),
             Ok(again) => {
                 eprintln!(
                     "{}",
@@ -1935,14 +2251,14 @@ impl Gate<'_> {
                     )
                 );
                 self.print_diff(&again.unsafe_, true);
-                Verdict::Stop(1)
+                (Verdict::Stop(1), false)
             }
             Err(e) => {
                 eprintln!(
                     "{}",
                     tf("sgw.approvals.unread", &[("error", &format!("{e:#}"))])
                 );
-                Verdict::Stop(1)
+                (Verdict::Stop(1), false)
             }
         }
     }
@@ -2763,5 +3079,93 @@ mod tests {
         assert_eq!(quote("recreate"), "recreate");
         assert_eq!(quote("--project=/a b"), "'--project=/a b'");
         assert_eq!(quote("it's"), r"'it'\''s'");
+    }
+
+    /// #899: the gateway's data volume made as compose makes it: its definition's driver,
+    /// options and labels, under compose's own labels for the project and the key.
+    #[test]
+    fn the_data_volume_is_made_as_compose_would() {
+        let b = fixture("baseline.json");
+        let def = volume_def(&b, "gateway-data-sgw-sample").unwrap();
+        assert_eq!(def.key, "gateway-data");
+        assert_eq!(
+            volume_create_args(
+                "gateway-data-sgw-sample",
+                &def,
+                "p_devcontainer",
+                Some("2.40.3")
+            ),
+            [
+                "volume",
+                "create",
+                "--label",
+                "com.docker.compose.project=p_devcontainer",
+                "--label",
+                "com.docker.compose.version=2.40.3",
+                "--label",
+                "com.docker.compose.volume=gateway-data",
+                "gateway-data-sgw-sample",
+            ]
+        );
+        // a driver, its options and labels of the project's; compose's labels are compose's
+        let cfg = serde_json::json!({
+            "name": "p_devcontainer",
+            "volumes": {"data": {
+                "name": "gw-x",
+                "driver": "local",
+                "driver_opts": {"type": "tmpfs", "o": "size=1m"},
+                "labels": {"team": "a", "com.docker.compose.project": "other"}
+            }, "cache": {}}
+        });
+        let def = volume_def(&cfg, "gw-x").unwrap();
+        assert_eq!(
+            volume_create_args("gw-x", &def, "p_devcontainer", None),
+            [
+                "volume",
+                "create",
+                "--driver",
+                "local",
+                "--opt",
+                "o=size=1m",
+                "--opt",
+                "type=tmpfs",
+                "--label",
+                "com.docker.compose.project=p_devcontainer",
+                "--label",
+                "com.docker.compose.volume=data",
+                "--label",
+                "team=a",
+                "gw-x",
+            ]
+        );
+        // `<project>_<key>` when it has no name; none for a volume not defined
+        assert_eq!(
+            volume_def(&cfg, "p_devcontainer_cache").unwrap().key,
+            "cache"
+        );
+        assert!(volume_def(&cfg, "elsewhere").is_none());
+        // compose never makes an external volume
+        for ext in [serde_json::json!(true), serde_json::json!({"name": "x"})] {
+            let mut cfg = cfg.clone();
+            cfg["volumes"]["data"]["external"] = ext;
+            assert!(volume_def(&cfg, "gw-x").is_none());
+        }
+        let mut cfg = cfg.clone();
+        cfg["volumes"]["data"]["external"] = false.into();
+        assert!(volume_def(&cfg, "gw-x").is_some());
+    }
+
+    /// #899: docker's "no such volume" is a volume not there; anything else is docker's error.
+    #[test]
+    fn only_docker_saying_so_is_a_volume_not_there() {
+        for said in [
+            "Error response from daemon: get v: no such volume",
+            "Error: No such volume: v",
+        ] {
+            assert!(said_no_such_volume(said), "{said}");
+        }
+        assert!(!said_no_such_volume(
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"
+        ));
     }
 }

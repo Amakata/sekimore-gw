@@ -2047,6 +2047,21 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                 "{}",
                 tf("sgw.update.next_apply_sgw", &[("cmd", &apply_cmd)])
             );
+        } else if up_to_date
+            && super::approvals::first_start_pending(
+                docker,
+                project,
+                super::approvals::Files::Next {
+                    gw: &new_gw,
+                    base: &new_base,
+                    debian,
+                    dry: true,
+                },
+            )
+        {
+            // #899: the files are current, but --apply still asks what the first start runs
+            println!("{}", t("sgw.update.all_current"));
+            println!("{}", tf("sgw.update.first_pending", &[("cmd", &apply_cmd)]));
         } else if up_to_date {
             println!("{}", t("sgw.update.all_current"));
         } else {
@@ -2092,23 +2107,38 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     // compose.local.yml — checked for settings that weaken isolation before anything is written
     // or recreated. Nothing written or recreated needs no check
     let mut approved_now: Option<String> = None;
-    if !up_to_date {
+    // #899: files current, but the data volume the next start mounts is not there yet, or this
+    // host approved none of config.yml (a new host): checked all the same, so what the first
+    // start runs is approved and recorded now
+    let next_files = super::approvals::Files::Next {
+        gw: &new_gw,
+        base: &new_base,
+        debian,
+        dry: false,
+    };
+    // #899: a configuration recorded for a gateway that runs (restarted only by sgw), and a
+    // data volume found another's (the command fails, though it went on)
+    let mut config_recorded = false;
+    let mut refused_volume: Option<String> = None;
+    let first_start =
+        up_to_date && super::approvals::first_start_pending(docker, project, next_files);
+    if !up_to_date || first_start {
         let gate = super::approvals::Gate {
             docker,
             project,
-            files: super::approvals::Files::Next {
-                gw: &new_gw,
-                base: &new_base,
-                debian,
-            },
+            files: next_files,
             approve: opts.approve.as_deref(),
             no_tty: opts.no_tty,
             cmd: super::approvals::command_line(),
             preapproved: None,
             approve_config: opts.approve_config.as_deref(),
             config_changed: Default::default(),
+            refused_volume: Default::default(),
         };
-        match gate.before() {
+        let verdict = gate.before();
+        config_recorded = gate.config_changed.get();
+        refused_volume = gate.refused_volume.borrow_mut().take();
+        match verdict {
             Ok(super::approvals::Verdict::Go(h)) => approved_now = Some(h),
             Ok(super::approvals::Verdict::Stop(code)) => {
                 eprintln!("{}", t("sgw.update.unchanged"));
@@ -2248,6 +2278,7 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                 preapproved: approved_now.as_deref(),
                 approve_config: opts.approve_config.as_deref(),
                 config_changed: Default::default(),
+                refused_volume: Default::default(),
             };
             let held = if go {
                 match gate.before() {
@@ -2297,6 +2328,13 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         // between; --since names where the move started
         remain.push(tf("sgw.update.r_notes", &[("since", &cur_gw)]));
     }
+    // #899: the gateway that runs keeps what it ran until restarted (a recreate above restarts it)
+    if config_recorded && cur_gw == new_gw && docker.find_container(GATEWAY).is_ok() {
+        remain.push(t("sgw.update.r_restart_config"));
+    }
+    if let Some(v) = &refused_volume {
+        remain.push(tf("sgw.update.r_volume_refused", &[("volume", v)]));
+    }
     if !up_to_date {
         remain.push(t("sgw.update.r_commit"));
     }
@@ -2309,7 +2347,7 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
             println!("  - {r}");
         }
     }
-    Ok(0)
+    Ok(if refused_volume.is_some() { 1 } else { 0 })
 }
 
 fn print_owned(root: &Path) -> anyhow::Result<i32> {
