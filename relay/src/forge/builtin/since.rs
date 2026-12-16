@@ -250,6 +250,12 @@ pub fn day(s: &str) -> Option<i64> {
     date(s.trim())
 }
 
+/// #905: a date-time with its zone (`2026-12-01T10:00:00Z`, `…+09:00`), as a service writes
+/// when an item changed, in Unix seconds. Nothing else: not a date alone, not a span.
+pub fn instant(s: &str) -> Option<i64> {
+    date_time(s.trim())
+}
+
 /// A date (`2026-12-01`) as the first instant of that day in `zone`, in Unix seconds.
 pub fn day_in(s: &str, zone: &Zone) -> Option<i64> {
     day(s).map(|d| zone.start_of(d))
