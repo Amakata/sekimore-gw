@@ -1123,8 +1123,9 @@ struct Checks {
 #[derive(Debug, PartialEq)]
 enum Fit {
     Fits,
-    /// It fails this option of [`Checks::after`] only
-    Early(&'static str),
+    /// It fails this option of [`Checks::after`] only; by less than a second (`true`): Redmine
+    /// compares to the second (`> at - 1s`) a time it may keep finer than it writes
+    Early(&'static str, bool),
     /// It fails this option, which Redmine was asked to filter by
     Fails(&'static str),
 }
@@ -1153,7 +1154,7 @@ impl Checks {
                 format!("an issue's {field} is not a date-time with its zone, so {flag} cannot be checked")
             })?;
             if at < *from && fit == Fit::Fits {
-                fit = Fit::Early(flag);
+                fit = Fit::Early(flag, at + 1 >= *from);
             }
         }
         Ok(fit)
@@ -1442,11 +1443,14 @@ impl Redmine {
                 .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{}: {e}", r.host())))?;
             let scope = r.scope_of_issue(&issue).await?;
             match fit {
+                Fit::Fits | Fit::Early(_, true) if !by_day => {
+                    items.push(item(scope, listed(&issue)))
+                }
                 Fit::Fits => items.push(item(scope, listed(&issue))),
                 // asked by the day: one changed earlier that day is left out, and counted when
                 // it is in the target (the target's leaving out is not counted)
-                Fit::Early(_) if by_day => early += usize::from(r.admit(&scope, "").is_ok()),
-                Fit::Early(flag) | Fit::Fails(flag) => return Err(ignored(r, flag)),
+                Fit::Early(..) if by_day => early += usize::from(r.admit(&scope, "").is_ok()),
+                Fit::Early(flag, _) | Fit::Fails(flag) => return Err(ignored(r, flag)),
             }
         }
         let mut notes = Vec::new();
@@ -2444,7 +2448,8 @@ mod tests {
                 .unwrap(),
             Fit::Fails("--due")
         );
-        // times as instants, in any zone and with a fraction; an earlier one is early
+        // times as instants, in any zone and with a fraction; an earlier one is early, within a
+        // second as Redmine compares
         assert_eq!(
             fits(checks_of(
                 "*",
@@ -2463,7 +2468,17 @@ mod tests {
                 None,
                 Some(at - 86_400 * 11 - 9 * 3_600 + 1)
             )),
-            Fit::Early("--created-since")
+            Fit::Early("--created-since", true)
+        );
+        assert_eq!(
+            fits(checks_of(
+                "*",
+                &none,
+                &[],
+                None,
+                Some(at - 86_400 * 11 - 9 * 3_600 + 2)
+            )),
+            Fit::Early("--created-since", false)
         );
         // a filter that fails wins over an early time
         assert_eq!(
