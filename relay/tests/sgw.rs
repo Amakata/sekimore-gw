@@ -16420,3 +16420,309 @@ fn update_apply_on_a_new_host_without_the_gateway_image_makes_nothing() {
     assert!(volume_creates(&f).is_empty(), "{}", log(&f));
     assert!(!log(&f).contains("run --rm"), "{}", log(&f));
 }
+
+// ---- #908: sgw.toml's plugins on a host that has not installed them ----------------------------
+
+/// #908: `sgw <args>` on the fixture's project as a new host runs it: sgw's files read by the
+/// real Compose (the plugins file among those the containers were made with), no gateway data
+/// volume until `update --apply` makes it, the gateway image one with approved configurations.
+fn plugins_host_cmd(f: &Fixture, docker: &Path, args: &[&str]) -> Command {
+    let mut c = sgw(f, args);
+    c.env("FAKE_REAL_DOCKER", docker)
+        .env(
+            "FAKE_CONFIG_FILES",
+            "docker-compose.yml,docker-compose.relay.yml,docker-compose.plugins.yml,compose.local.yml",
+        )
+        .env("FAKE_PER_SERVICE", "1")
+        .env("FAKE_NO_VOLUME", "1")
+        .env("FAKE_DATA_VOLUME", "gateway-data-sample")
+        .env_remove("FAKE_NO_CONFIG_APPROVALS")
+        // the host's value would win over .env's
+        .env_remove("DEVCONTAINER_ID")
+        .env_remove("SEKIMORE_SECRET_ENV")
+        .env("USER", "alice");
+    c
+}
+
+/// `plugins_host_cmd` without a terminal: (code, stdout, stderr).
+fn plugins_host_run(f: &Fixture, docker: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let mut all = vec!["--no-tty"];
+    all.extend(args);
+    let out = plugins_host_cmd(f, docker, &all).output().unwrap();
+    let (stdout, stderr) = text(&out);
+    (out.status.code(), stdout, stderr)
+}
+
+/// #908: a project another host installed confluence and jira in (sgw.toml and the plugins file
+/// committed), cloned on this host: `sgw init`'s files, config.yml, and compose.local.yml giving
+/// dev one setting that weakens isolation (so there is always something to approve).
+fn two_plugins_elsewhere(f: &Fixture) {
+    let there = fixture();
+    init_here(&there);
+    assert_eq!(plugin(&there, &["install", "confluence"]).0, Some(0));
+    assert_eq!(plugin(&there, &["install", "jira"]).0, Some(0));
+    init_here(f);
+    for rel in ["sgw.toml", PLUGINS_FILE] {
+        std::fs::copy(there.project.join(rel), f.project.join(rel)).unwrap();
+    }
+    let cfg = f.project.join(".devcontainer/config");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("config.yml"), CFG_A).unwrap();
+    std::fs::write(
+        f.project.join(".devcontainer/compose.local.yml"),
+        "services:\n  dev:\n    cap_add: [SYS_PTRACE]\n",
+    )
+    .unwrap();
+}
+
+/// The short hash of the settings sgw said: as asked (`… own files (<hash>):`) or as approved.
+fn said_hash(said: &str) -> String {
+    for (open, close) in [
+        ("against sgw's own files (", "):"),
+        ("isolation: approved (", ")."),
+    ] {
+        if let Some(at) = said.find(open) {
+            let rest = &said[at + open.len()..];
+            return rest[..rest.find(close).expect(said)].to_string();
+        }
+    }
+    panic!("no hash in: {said}")
+}
+
+/// The lines of the compose settings sgw said, without what follows them (config.yml's).
+fn settings_lines(said: &str) -> Vec<&str> {
+    let at = said
+        .find("Compose settings that weaken isolation, against")
+        .expect(said);
+    said[at..]
+        .lines()
+        .skip(1)
+        .take_while(|l| l.starts_with("  + ") || l.starts_with("  - "))
+        .collect()
+}
+
+const PLUGIN_LINES: [&str; 2] = [
+    "  confluence: confluence (confluence@gateway)",
+    "  jira: jira (jira@gateway)",
+];
+
+/// #908: on a new host, answered yes: the plugins are installed here before the settings are
+/// checked, so update --apply approves the set restart and verify read afterwards (one hash,
+/// asked once), and verify passes the item.
+#[test]
+fn update_apply_installs_sgw_toml_s_plugins_when_told_and_approves_what_restart_reads() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    two_plugins_elsewhere(&f);
+    let (shown, stderr, code) = in_terminal(
+        plugins_host_cmd(&f, &docker, &["update", "--apply", "--yes", "--offline"]),
+        "y\ny\ny\n",
+    );
+    assert_eq!(code, Some(0), "{shown}{stderr}");
+    let ask = shown
+        .find("Install these plugins on this host? [y/N] ")
+        .expect(&shown);
+    let settings = shown
+        .find("Compose settings that weaken isolation")
+        .expect(&shown);
+    assert!(ask < settings, "{shown}");
+    for l in PLUGIN_LINES {
+        assert!(shown.contains(&format!("{l}\n")), "{l}: {shown}");
+    }
+    assert!(
+        shown.contains("Installed on this host: confluence, jira"),
+        "{shown}"
+    );
+    // the plugins are sgw's: only the project's own setting is asked
+    assert_eq!(
+        settings_lines(&shown),
+        ["  + dev cap_add SYS_PTRACE"],
+        "{shown}"
+    );
+    assert!(!shown.contains("Not installed"), "{shown}");
+    let approved = said_hash(&shown);
+    let (_, stdout, _) = plugin(&f, &["list"]);
+    assert!(!stdout.contains("not installed on this host"), "{stdout}");
+
+    let (code, stdout, stderr) = plugins_host_run(&f, &docker, &["restart"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert_eq!(said_hash(&stdout), approved, "{stdout}");
+    assert!(!stderr.contains("--approve"), "{stderr}");
+    let (_, stdout, stderr) = plugins_host_run(&f, &docker, &["verify"]);
+    let item = stdout
+        .find("== compose: settings that weaken isolation")
+        .or_else(|| stdout.find("compose: settings that weaken isolation"))
+        .expect(&stdout);
+    let item = &stdout[item..];
+    let item = &item[..item.find("configuration: the gateway runs").expect(item)];
+    assert!(
+        item.contains("WARN: approved on this host: the settings above weaken isolation")
+            && !item.contains("FAIL"),
+        "{item}{stderr}"
+    );
+    assert_eq!(diff_lines(item), ["  + dev cap_add SYS_PTRACE"], "{item}");
+}
+
+/// #908: answered no, and without a terminal: nothing is installed, the plugins' services are
+/// the project's and asked about as before (the hash restart asks for), and the run says which
+/// commands install them.
+#[test]
+fn update_apply_not_told_to_install_keeps_the_plugins_the_project_s() {
+    let Some(docker) = real_docker() else { return };
+    for terminal in [true, false] {
+        let f = fixture();
+        two_plugins_elsewhere(&f);
+        let (shown, code) = if terminal {
+            let (shown, stderr, code) = in_terminal(
+                plugins_host_cmd(&f, &docker, &["update", "--apply", "--yes", "--offline"]),
+                "n\nn\n",
+            );
+            assert!(
+                shown.contains("Install these plugins on this host? [y/N] "),
+                "{shown}"
+            );
+            (format!("{shown}{stderr}"), code)
+        } else {
+            let (code, stdout, stderr) =
+                plugins_host_run(&f, &docker, &["update", "--apply", "--yes", "--offline"]);
+            assert!(!stdout.contains("[y/N]"), "{stdout}");
+            (format!("{stdout}{stderr}"), code)
+        };
+        assert_eq!(code, Some(1), "{terminal}: {shown}");
+        for l in PLUGIN_LINES {
+            assert!(shown.contains(&format!("{l}\n")), "{l}: {shown}");
+        }
+        assert!(
+            shown.contains(
+                "Not installed: their services are asked about below as the project's. To install \
+                 them on this host: sgw plugin install confluence; sgw plugin install jira"
+            ),
+            "{shown}"
+        );
+        let lines = settings_lines(&shown);
+        assert!(lines.contains(&"  + dev cap_add SYS_PTRACE"), "{shown}");
+        for svc in ["sekimore-confluence", "sekimore-jira"] {
+            assert!(
+                lines.iter().any(
+                    |l| l.starts_with(&format!("  + {svc} image ghcr.io/amakata/sekimore-gw:"))
+                ),
+                "{svc}: {shown}"
+            );
+        }
+        let (_, stdout, _) = plugin(&f, &["list"]);
+        assert!(
+            stdout
+                .contains("not installed on this host (sgw.toml has it): sgw plugin install jira"),
+            "{stdout}"
+        );
+        // what restart asks is what update --apply asked
+        let (code, stdout, stderr) = plugins_host_run(&f, &docker, &["restart"]);
+        assert_eq!(code, Some(1), "{stdout}{stderr}");
+        assert_eq!(
+            said_hash(&stderr),
+            said_hash(&shown),
+            "{terminal}: {stderr}"
+        );
+    }
+}
+
+/// #908: a plugin line dev added to sgw.toml (this host installed confluence only) is listed and
+/// asked about, never installed without a yes; a source outside the gateway's kinds is neither
+/// offered nor given an install command.
+#[test]
+fn a_plugin_dev_added_to_sgw_toml_is_asked_about_and_installed_only_on_yes() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    two_plugins_elsewhere(&f);
+    assert_eq!(plugin(&f, &["install", "confluence"]).0, Some(0));
+    let toml = f.project.join("sgw.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    assert!(text.contains("\"jira\" = \"jira@gateway\""), "{text}");
+    std::fs::write(
+        &toml,
+        text.replace("[plugins]\n", "[plugins]\n\"evil\" = \"elsewhere@1.0\"\n"),
+    )
+    .unwrap();
+    let (shown, stderr, code) = in_terminal(
+        plugins_host_cmd(&f, &docker, &["update", "--apply", "--yes", "--offline"]),
+        "n\nn\n",
+    );
+    assert_eq!(code, Some(1), "{shown}{stderr}");
+    assert!(shown.contains(&format!("{}\n", PLUGIN_LINES[1])), "{shown}");
+    assert!(!shown.contains(PLUGIN_LINES[0]), "{shown}");
+    assert!(
+        !shown.contains("evil") && !stderr.contains("evil"),
+        "{shown}{stderr}"
+    );
+    assert!(
+        shown.contains("To install them on this host: sgw plugin install jira\n"),
+        "{shown}"
+    );
+    let lines = settings_lines(&shown);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("  + sekimore-jira image ")),
+        "{shown}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("sekimore-confluence")),
+        "{shown}"
+    );
+    let (_, stdout, _) = plugin(&f, &["list"]);
+    assert!(stdout.contains("sgw plugin install jira"), "{stdout}");
+    // restart still takes it as the project's
+    let (code, stdout, stderr) = plugins_host_run(&f, &docker, &["restart"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        diff_lines(&stderr)
+            .iter()
+            .any(|l| l.starts_with("  + sekimore-jira image ")),
+        "{stderr}"
+    );
+    // told yes: installed, and sgw's from then on
+    let (shown, stderr, code) = in_terminal(
+        plugins_host_cmd(&f, &docker, &["update", "--apply", "--yes", "--offline"]),
+        "y\ny\ny\n",
+    );
+    assert_eq!(code, Some(0), "{shown}{stderr}");
+    assert!(shown.contains("Installed on this host: jira"), "{shown}");
+    assert_eq!(
+        settings_lines(&shown),
+        ["  + dev cap_add SYS_PTRACE"],
+        "{shown}"
+    );
+}
+
+/// #908: the plugins file edited by hand is still the project's change after update --apply
+/// installed the plugins: restart compares it with what sgw writes for the recorded plugins.
+#[test]
+fn a_hand_edited_plugins_file_still_shows_after_the_plugins_are_installed() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    two_plugins_elsewhere(&f);
+    let (shown, stderr, code) = in_terminal(
+        plugins_host_cmd(&f, &docker, &["update", "--apply", "--yes", "--offline"]),
+        "y\ny\ny\n",
+    );
+    assert_eq!(code, Some(0), "{shown}{stderr}");
+    let file = f.project.join(PLUGINS_FILE);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let edited = text.replacen(
+        "    restart: unless-stopped\n",
+        "    restart: unless-stopped\n    privileged: true\n",
+        1,
+    );
+    assert_ne!(edited, text);
+    std::fs::write(&file, edited).unwrap();
+    let (code, stdout, stderr) = plugins_host_run(&f, &docker, &["restart"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert_eq!(
+        diff_lines(&stderr),
+        [
+            "  + dev cap_add SYS_PTRACE",
+            "  + sekimore-confluence privileged true"
+        ],
+        "{stderr}"
+    );
+}

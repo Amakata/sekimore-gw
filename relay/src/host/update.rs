@@ -2056,6 +2056,7 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                     base: &new_base,
                     debian,
                     dry: true,
+                    install: None,
                 },
             )
         {
@@ -2110,11 +2111,12 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     // #899: files current, but the data volume the next start mounts is not there yet, or this
     // host approved none of config.yml (a new host): checked all the same, so what the first
     // start runs is approved and recorded now
-    let next_files = super::approvals::Files::Next {
+    let mut next_files = super::approvals::Files::Next {
         gw: &new_gw,
         base: &new_base,
         debian,
         dry: false,
+        install: None,
     };
     // #899: a configuration recorded for a gateway that runs (restarted only by sgw), and a
     // data volume found another's (the command fails, though it went on)
@@ -2122,6 +2124,17 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     let mut refused_volume: Option<String> = None;
     let first_start =
         up_to_date && super::approvals::first_start_pending(docker, project, next_files);
+    // #908: sgw.toml's plugins this host has not installed, asked about apart: installed, they
+    // are sgw's in the check below as in restart's and verify's after it (one approval);
+    // not, they stay the project's there, as before
+    let install = if !up_to_date || first_start {
+        plugins_to_install(root, &plugins_all, &new_gw, opts.no_tty)
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    if let super::approvals::Files::Next { install: i, .. } = &mut next_files {
+        *i = (!install.is_empty()).then_some(&install);
+    }
     if !up_to_date || first_start {
         let gate = super::approvals::Gate {
             docker,
@@ -2149,6 +2162,21 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                 eprintln!("{}", t("sgw.update.unchanged"));
                 return Ok(1);
             }
+        }
+        // #908: as `sgw plugin install` records them; the file and sgw.toml are written below
+        if !install.is_empty() {
+            super::hostkey::update_record(root, |r| {
+                r.plugins
+                    .extend(install.iter().map(|(i, s)| (i.clone(), s.clone())));
+            })?;
+            let names: Vec<&str> = install.keys().map(String::as_str).collect();
+            println!(
+                "{}",
+                tf(
+                    "sgw.update.plugins_installed",
+                    &[("plugins", &names.join(", "))]
+                )
+            );
         }
     }
     let mut remain: Vec<String> = Vec::new();
@@ -2417,6 +2445,50 @@ pub fn write_file(path: &Path, content: &[u8], executable: bool) -> anyhow::Resu
     drop(f);
     std::fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
     Ok(())
+}
+
+/// #908: the plugins `plugins` (sgw.toml's, which dev can write) lists that this host has not
+/// installed, said one a line, and asked whether to install them here. Yes: instance → what the
+/// record will hold. No, or no one to ask: none, and the command that installs each.
+fn plugins_to_install(
+    root: &Path,
+    plugins: &std::collections::BTreeMap<String, String>,
+    gw: &str,
+    no_tty: bool,
+) -> std::collections::BTreeMap<String, String> {
+    let pending = super::plugins::not_installed_here(root, plugins, gw);
+    if pending.is_empty() {
+        return std::collections::BTreeMap::new();
+    }
+    println!("{}", t("sgw.update.plugins_pending"));
+    for p in &pending {
+        println!(
+            "  {}",
+            tf(
+                "sgw.update.plugins_line",
+                &[
+                    ("name", &p.instance),
+                    ("kind", &p.kind),
+                    ("spec", &super::approvals::escape(&p.spec)),
+                ]
+            )
+        );
+    }
+    if !no_tty && ask(&t("sgw.update.ask_plugins")) {
+        return pending
+            .iter()
+            .map(|p| (p.instance.clone(), p.recorded()))
+            .collect();
+    }
+    let cmds: Vec<String> = pending.iter().map(|p| p.install_cmd()).collect();
+    println!(
+        "{}",
+        tf(
+            "sgw.update.plugins_not_installed",
+            &[("cmds", &cmds.join("; "))]
+        )
+    );
+    std::collections::BTreeMap::new()
 }
 
 pub fn ask(prompt: &str) -> bool {
