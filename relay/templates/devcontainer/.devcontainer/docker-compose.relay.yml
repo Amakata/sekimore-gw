@@ -76,7 +76,7 @@ services:
       - SEKIMORE_SIGNING_KEY_COMMENT=${SEKIMORE_SIGNING_KEY_COMMENT:-}
 
   sekimore-github:
-    image: ghcr.io/amakata/sekimore-gw:0.3.5
+    image: ghcr.io/amakata/sekimore-gw:0.3.6
     entrypoint:
       - sekimore-relay
       - sidecar

@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.5 -->
+<!-- reviewed-up-to: 0.3.6 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -77,7 +77,8 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.2-beta.13 | [0.3.2-beta.14](#032-beta14-an-unknown-action-in-a-project-wide-sidecar-key-is-refused-prerelease), **only if `relay.project.permissions` names a sidecar action that does not exist: run `sgw check` first** |
 | 0.3.2-beta.14 – 0.3.2-beta.17 | Nothing: `sgw update --apply` (they are in the 0.3.2 section below) |
 | 0.3.2-beta.18 | Nothing: 0.3.2 is 0.3.2-beta.18 with its final version number. `sgw update --apply` |
-| 0.3.2 – 0.3.4 | [0.3.5](#035-the-first-start-on-a-new-host-runs-the-approved-configuration), **only if a script runs `sgw update --apply` without a terminal**; otherwise nothing: `sgw update --apply` |
+| 0.3.2 – 0.3.4 | [0.3.5](#035-the-first-start-on-a-new-host-runs-the-approved-configuration), **only if a script runs `sgw update --apply` without a terminal**; otherwise nothing: `sgw update --apply`. Then the row below |
+| 0.3.5 | [0.3.6](#036-redmine-time-permissions-basic-auth-options-and-the-plugin-question), **only to use the new Redmine permissions or options, or if a script runs `sgw update --apply` without a terminal**; otherwise nothing: `sgw update --apply` |
 | 0.3.1, or 0.2.x moving to 0.3.2 or later | [0.3.2](#032-from-031-or-02x), **everyone: `sgw update --migrate`, then `--migrate --apply` (`--take-mine` when asked), then `sgw update --apply --force`, then Rebuild Container** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
@@ -1689,3 +1690,11 @@ Use `sgw update --notes --since <your version>` to read the sections the move cr
 - with or without a terminal, when a record meets a data volume of another project: it exits 1 and names the volume.
 
 For a script: pass `--approve` and `--approve-config` after you have read what they approve (`sgw update` shows it), or run it once on a terminal. A project whose `config.yml` is empty (`{}`, `---`, comments only) asks for nothing and is unchanged.
+
+## 0.3.6 Redmine time permissions, Basic auth options and the plugin question
+
+**Only to use what is new, or if a script runs `sgw update --apply` without a terminal.** Nothing in an existing `config.yml` changes meaning.
+
+- **New Redmine permissions `time_read` and `time_log`.** `time_read` allows `time list`, `time show` and `time summary`; `time_log` allows `time log` and `time update`. Neither is implied by any existing permission (`read`, `write` and the rest), nor by each other: a target that should read and log hours names both. Without them, the `time` commands are refused.
+- **New credential options `basic_username` / `basic_password`** on `relay.sidecars.<name>.credentials`, for a service behind a reverse proxy that asks HTTP Basic auth. Name both or neither; `sgw login` asks for them. They are sent to that instance's host only. **Jira and Confluence refuse them** when the configuration is loaded: their own credential already uses the `Authorization` header.
+- **`sgw update --apply` now asks whether to install the plugins listed in `sgw.toml`** on this host, the same as `sgw plugin install`. Answer yes and restart and verify approve the same set; answer no, or run without a terminal, and nothing is installed (the install commands are printed). A script that passed an `--approve` hash computed before this change must read `sgw update` again: a yes changes the set to approve.

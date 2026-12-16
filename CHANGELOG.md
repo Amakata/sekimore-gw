@@ -12,6 +12,20 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.6 (2026-12-16)
+
+A patch release of the 0.3 line. Nothing to change when you upgrade: `sgw update --apply`. The Redmine sidecar can read and log spent time and reach a site behind HTTP Basic auth; `sgw update --apply` offers to install the plugins `sgw.toml` lists. See UPGRADING (0.3.6) for the new options.
+
+### Fix
+
+- Redmine: on an older Redmine that refuses a date-time filter, `updated_on` and `created_on` are asked by the day, and a filter Redmine ignores is refused instead of answered unfiltered (#907)
+- `sgw update --apply` no longer leaves a project asking twice: the plugins `sgw.toml` lists are offered for install here, so `sgw restart` and `sgw verify` approve the same set (#909)
+
+### Enhancement
+
+- Built-in sidecars take `credentials.basic_username` / `basic_password` for a service behind a proxy that asks HTTP Basic auth; Jira and Confluence refuse them (#904)
+- Redmine `time list` / `show` / `summary` (permission `time_read`) and `time log` / `update` (permission `time_log`); `meta --kind activity` lists the activities (#906)
+
 ## 0.3.5 (2026-12-16)
 
 A patch release of the 0.3 line. `sgw update --apply` on a new host now records the approvals, so the first start runs the approved configuration. A script that runs `sgw update --apply` without a terminal may now exit 1: see UPGRADING (0.3.5).
