@@ -78,6 +78,11 @@ pub fn parse_spec(spec: &str) -> (&str, &str) {
     }
 }
 
+/// #908: two entries of `[plugins]` that run the same: a bare `<plugin>` is `<plugin>@gateway`.
+pub fn same_spec(a: &str, b: &str) -> bool {
+    parse_spec(a) == parse_spec(b)
+}
+
 /// The plugin an entry of `[plugins]` runs, when sgw can write a service for it: one of the
 /// gateway's kinds at the gateway's version, under a usable name.
 fn runnable<'a>(instance: &str, spec: &'a str) -> Option<&'a str> {
@@ -496,7 +501,8 @@ impl Pending {
 /// #908: the plugins in `listed` (sgw.toml's `[plugins]`, which dev can write) this host's
 /// record does not have, of those `sgw plugin install` takes for a project on gateway `gw`: one
 /// of the gateway's kinds at its version, under a name `install` gives it, and on a gateway
-/// before `plugin:` one instance a kind. Any other entry runs nothing (`plugin list` says why).
+/// before `plugin:` a kind no other entry of `listed` runs. Any other entry runs nothing (`plugin
+/// list` says why).
 pub fn not_installed_here(
     root: &Path,
     listed: &BTreeMap<String, String>,
@@ -518,18 +524,17 @@ fn pending_of(
         if !installable_as(kind, instance) {
             continue;
         }
-        let want = format!("{kind}@{GATEWAY}");
-        if recorded.get(instance) == Some(&want) {
+        if recorded.get(instance).is_some_and(|r| same_spec(r, spec)) {
             continue;
         }
-        if !reads_plugin_key(gw) {
-            let taken = recorded
+        // as `install` refuses it: another entry of the kind beside it, on a gateway before
+        // `plugin:`
+        if !reads_plugin_key(gw)
+            && listed
                 .iter()
                 .any(|(i, s)| i != instance && parse_spec(s).0 == kind)
-                || out.iter().any(|p| p.kind == kind);
-            if taken {
-                continue;
-            }
+        {
+            continue;
         }
         out.push(Pending {
             instance: instance.clone(),
@@ -728,7 +733,7 @@ pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32
     }
     let want = format!("{plugin}@{GATEWAY}");
     if let Some(have) = toml.plugins.get(instance) {
-        if *have != want {
+        if !same_spec(have, &want) {
             bail!(tf(
                 "sgw.plugin.taken",
                 &[
@@ -757,13 +762,16 @@ pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32
         }
     }
     let recorded = recorded_plugins(root);
-    let again = toml.plugins.get(instance) == Some(&want) && recorded.get(instance) == Some(&want);
+    let holds = |m: &BTreeMap<String, String>| m.get(instance).is_some_and(|s| same_spec(s, &want));
+    let again = holds(&toml.plugins) && holds(&recorded);
     // sgw.toml's other plugins this host did not install are written too: said, so the person
     // does not take them for this one when sgw recreate asks about them
     let others: Vec<String> = toml
         .plugins
         .iter()
-        .filter(|(i, s)| i.as_str() != instance && recorded.get(*i) != Some(*s))
+        .filter(|(i, s)| {
+            i.as_str() != instance && !recorded.get(*i).is_some_and(|r| same_spec(r, s))
+        })
         .map(|(i, s)| super::approvals::escape(&format!("{i} ({s})")))
         .collect();
     let mut plugins = toml.plugins.clone();
@@ -1175,7 +1183,7 @@ pub fn rows(root: &Path, live: Option<&Live>) -> anyhow::Result<Vec<Row>> {
                 "sgw.plugin.s_not_in_toml",
                 &[("name", &super::approvals::escape(name))],
             )
-        } else if recorded.get(name) != Some(&spec) {
+        } else if !recorded.get(name).is_some_and(|r| same_spec(r, &spec)) {
             tf(
                 "sgw.plugin.s_not_here",
                 &[("cmd", &install_cmd(plugin, name))],
@@ -1319,25 +1327,50 @@ mod tests {
             got[1].install_cmd(),
             "sgw plugin install confluence --as wiki"
         );
-        // recorded under another spelling of the same: installed already
-        let recorded = map(&[("jira", "jira@gateway"), ("wiki", "confluence@gateway")]);
+        // recorded under another spelling of the same (bare or `@gateway`, either way round):
+        // installed already
+        let recorded = map(&[("jira", "jira"), ("wiki", "confluence@gateway")]);
         assert!(pending_of(&recorded, &listed, gw)
             .iter()
             .all(|p| p.instance != "jira" && p.instance != "wiki"));
+        // installed as another kind: offered, as `install` would replace it
+        let recorded = map(&[("jira", "confluence@gateway")]);
+        assert!(pending_of(&recorded, &listed, gw)
+            .iter()
+            .any(|p| p.instance == "jira"));
     }
 
-    /// #908: a gateway from before `plugin:` runs one instance a kind, as `install` refuses a
-    /// second
+    /// #908: a bare `<plugin>` is `<plugin>@gateway`; another kind or version is not
     #[test]
-    fn a_gateway_before_plugin_instances_is_offered_one_a_kind() {
-        let listed = map(&[("jira", "jira@gateway"), ("jira-legacy", "jira@gateway")]);
-        let got = pending_of(&BTreeMap::new(), &listed, "0.3.2-beta.11");
-        assert_eq!(got.len(), 1, "{got:?}");
-        let recorded = map(&[("jira", "jira@gateway")]);
-        assert!(pending_of(&recorded, &listed, "0.3.2-beta.11").is_empty());
+    fn a_bare_plugin_is_the_same_as_at_gateway() {
+        assert!(same_spec("jira", "jira@gateway"));
+        assert!(same_spec("jira@gateway", " jira "));
+        assert!(!same_spec("jira", "jira@0.1.0"));
+        assert!(!same_spec("jira", "confluence"));
+    }
+
+    /// #908: on a gateway from before `plugin:`, an instance whose kind another entry of
+    /// sgw.toml runs is not offered, as `install` refuses it; a kind alone is
+    #[test]
+    fn a_gateway_before_plugin_instances_is_offered_a_kind_no_sibling_runs() {
+        let old = "0.3.2-beta.11";
+        let listed = map(&[
+            ("jira", "jira@gateway"),
+            ("jira-legacy", "jira@gateway"),
+            ("confluence", "confluence@gateway"),
+        ]);
+        let names =
+            |got: Vec<Pending>| -> Vec<String> { got.into_iter().map(|p| p.instance).collect() };
         assert_eq!(
-            pending_of(&BTreeMap::new(), &listed, PLUGIN_KEY_SINCE).len(),
-            2
+            names(pending_of(&BTreeMap::new(), &listed, old)),
+            ["confluence"]
+        );
+        // one of them installed here already: the other is still refused
+        let recorded = map(&[("jira", "jira@gateway")]);
+        assert_eq!(names(pending_of(&recorded, &listed, old)), ["confluence"]);
+        assert_eq!(
+            names(pending_of(&BTreeMap::new(), &listed, PLUGIN_KEY_SINCE)),
+            ["confluence", "jira", "jira-legacy"]
         );
     }
 

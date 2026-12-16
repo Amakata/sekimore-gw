@@ -2163,21 +2163,6 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                 return Ok(1);
             }
         }
-        // #908: as `sgw plugin install` records them; the file and sgw.toml are written below
-        if !install.is_empty() {
-            super::hostkey::update_record(root, |r| {
-                r.plugins
-                    .extend(install.iter().map(|(i, s)| (i.clone(), s.clone())));
-            })?;
-            let names: Vec<&str> = install.keys().map(String::as_str).collect();
-            println!(
-                "{}",
-                tf(
-                    "sgw.update.plugins_installed",
-                    &[("plugins", &names.join(", "))]
-                )
-            );
-        }
     }
     let mut remain: Vec<String> = Vec::new();
     if up_to_date {
@@ -2260,6 +2245,8 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         );
     }
     // #741: what this host wrote and the person confirmed, signed beside the host's key
+    // #908: with them, the plugins said to be installed (as `sgw plugin install` records them):
+    // a run that stops before here leaves none installed
     super::hostkey::update_record(root, |r| {
         r.accepted_local = local_text.clone();
         r.files = super::hostkey::shas(
@@ -2267,7 +2254,19 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                 .iter()
                 .map(|(tpl, _, _, target)| (tpl.path, target.as_bytes())),
         );
+        r.plugins
+            .extend(install.iter().map(|(i, s)| (i.clone(), s.clone())));
     })?;
+    if !install.is_empty() {
+        let names: Vec<&str> = install.keys().map(String::as_str).collect();
+        println!(
+            "{}",
+            tf(
+                "sgw.update.plugins_installed",
+                &[("plugins", &names.join(", "))]
+            )
+        );
+    }
     // #378, #741: a language image is pinned in the project's own Dockerfile.local, which sgw
     // never writes: the newer tag is the project's to take
     for (pin, to) in &lang_moves {

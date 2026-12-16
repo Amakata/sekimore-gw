@@ -691,6 +691,8 @@ sgw plugin remove redmine
   yes installs them as `sgw plugin install` does, before the settings are checked, so the one
   approval it records is what `sgw restart` and `sgw verify` read. No, or no terminal, installs
   nothing, asks about their services as before, and prints the `sgw plugin install` commands.
+  Yes changes the set of settings to approve (their services are no longer in it), so an
+  `--approve <hash>` printed by an earlier run without them installed no longer matches.
 - A built-in written by hand into `docker-compose.relay.yml` before (now sgw's, rewritten by
   `sgw update`) or moved into `compose.local.yml` by `sgw update --migrate`: `sgw plugin list`,
   `sgw recreate` and `sgw check` name the `sgw plugin install` command and the `socket:` to change.
