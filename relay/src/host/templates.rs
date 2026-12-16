@@ -307,7 +307,11 @@ pub fn write(
         r.accepted_local = local.clone();
         r.files = super::hostkey::shas(written.iter().map(|(p, c)| (*p, c.as_bytes())));
         // what this host had installed of the plugins kept
-        r.plugins.retain(|i, s| plugins.get(i) == Some(s));
+        r.plugins.retain(|i, s| {
+            plugins
+                .get(i)
+                .is_some_and(|p| super::plugins::same_spec(p, s))
+        });
     })?;
     let name = if kept_env {
         std::fs::read_to_string(root.join(ENV))

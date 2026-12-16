@@ -938,6 +938,10 @@ pub enum Files<'a> {
         /// #899: `sgw update` without --apply: read only, nothing recorded on the host (not the
         /// project's name, not a key)
         dry: bool,
+        /// #908: the plugins the person just said to install on this host (instance → what the
+        /// record will hold), sgw's from this check on as if installed: recorded once the run
+        /// goes through, so restart and verify read the same baseline
+        install: Option<&'a BTreeMap<String, String>>,
     },
 }
 
@@ -1379,11 +1383,18 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
         // #743: the plugins file as sgw writes it from the plugins installed on this host (its
         // record, out of dev's reach), never from sgw.toml or the file, which dev can write.
         // update --apply writes it from sgw.toml: a plugin there that was not installed here is
-        // the project's, and asked about
-        let installed = host_record
+        // the project's, and asked about, unless the person said to install it in this run (#908)
+        let mut installed = host_record
             .as_ref()
             .map(|r| r.plugins.clone())
             .unwrap_or_default();
+        if let Files::Next {
+            install: Some(more),
+            ..
+        } = files
+        {
+            installed.extend(more.iter().map(|(i, s)| (i.clone(), s.clone())));
+        }
         let text = super::plugins::render_at(&installed, &gw, &base, debian);
         sgw_texts.push(text.clone());
         let path = scratch.join(format!("{BASELINE_PREFIX}{}", super::plugins::NAME));

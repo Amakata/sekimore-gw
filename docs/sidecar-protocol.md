@@ -692,7 +692,13 @@ sgw plugin remove redmine
   operator to approve them (#793).
 - The services sgw wrote on this host are sgw's own (#741): not asked about. A change to the
   file outside sgw, or a plugin another host installed (the file and `sgw.toml` are committed),
-  is shown and asked about until `sgw plugin install` is run here.
+  is shown and asked about until `sgw plugin install` is run here. `sgw update --apply` lists the
+  plugins `sgw.toml` has that this host has not installed and asks whether to install them (#908):
+  yes installs them as `sgw plugin install` does, before the settings are checked, so the one
+  approval it records is what `sgw restart` and `sgw verify` read. No, or no terminal, installs
+  nothing, asks about their services as before, and prints the `sgw plugin install` commands.
+  Yes changes the set of settings to approve (their services are no longer in it), so an
+  `--approve <hash>` printed by an earlier run without them installed no longer matches.
 - A built-in written by hand into `docker-compose.relay.yml` before (now sgw's, rewritten by
   `sgw update`) or moved into `compose.local.yml` by `sgw update --migrate`: `sgw plugin list`,
   `sgw recreate` and `sgw check` name the `sgw plugin install` command and the `socket:` to change.
