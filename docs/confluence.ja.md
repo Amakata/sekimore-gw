@@ -261,7 +261,7 @@ Data Center は `host` のルートにあるものとして呼ぶ（`https://<ho
 `basic_password`（0.3.6+、[docs/redmine.ja.md](redmine.ja.md#http-basic-認証の奥にあるサイト)）は
 Confluence では断る。Confluence 自身の資格情報が `Authorization` を使う（Data Center は Bearer
 トークン、Cloud はメールと API トークンの Basic）。プロキシの Basic 認証が読むのもこのヘッダだけ。
-プロキシの 401（`WWW-Authenticate: Basic` で、Atlassian の `X-AREQUESTID` が無いもの）は、
+プロキシの 401（`WWW-Authenticate: Basic` で、Atlassian の `X-AREQUESTID`、`X-AUSERNAME`、`X-ASEN`、`X-Seraph-LoginReason` のどれも無いもの）は、
 トークンが断られたとは言わずプロキシのものと伝える。
 
 祖先とラベルは、対象がそれを見るときだけ要る。ツリー（`trees`、`exclude.trees`）には祖先、

@@ -1200,9 +1200,14 @@ pub fn sidecar_lines(check: &str) -> Vec<(String, SidecarState, String)> {
 /// What to do of a built-in sidecar's failed line. #902: a proxy's Basic auth in front of the
 /// site refused the call, not the service: its key is not what to fix.
 fn sidecar_fix(name: &str, line: &str) -> String {
-    if line.contains("WWW-Authenticate: Basic") {
+    // a kind whose own credential takes Authorization (Jira, Confluence) cannot send Basic auth
+    if line.contains("WWW-Authenticate: Basic")
+        && line.contains("this sidecar cannot send Basic auth")
+    {
+        "a proxy in front of the site answered, not the service, so the token is not what to fix: reach the site by a host the proxy does not guard, or have the proxy let /rest/ through, then sgw check".to_string()
+    } else if line.contains("WWW-Authenticate: Basic") {
         format!(
-            "a proxy in front of the site answered, not the service, so the key is not what to fix: relay.sidecars.{name}.credentials.basic_username and basic_password are what it takes, where the kind can send them (sgw var set <key> --secret), then sgw check"
+            "a proxy in front of the site answered, not the service, so the key is not what to fix: relay.sidecars.{name}.credentials.basic_username and basic_password are what it takes (sgw var set <key> --secret), then sgw check"
         )
     } else {
         format!(
@@ -2914,6 +2919,15 @@ mod tests {
             fix[1],
             "fix the key (sgw var set <key> --secret) or relay.sidecars.jira.host, then sgw check"
         );
+        // Jira Data Center behind a proxy: it cannot send Basic auth, so nothing to set
+        let check = "  sidecar jira:  ERROR — jira.example.com asks for HTTP Basic auth (401, WWW-Authenticate: Basic): a proxy in front of the service refused the call before the service read it, and this sidecar cannot send Basic auth (the sidecar sends the Data Center token as a Bearer token in Authorization, …). Ask a human to run sgw check\n";
+        let (n, _, l) = &sidecar_lines(check)[0];
+        let fix = sidecar_fix(n, l);
+        assert_eq!(
+            fix,
+            "a proxy in front of the site answered, not the service, so the token is not what to fix: reach the site by a host the proxy does not guard, or have the proxy let /rest/ through, then sgw check"
+        );
+        assert!(!fix.contains("basic_username"), "{fix}");
     }
 
     #[test]

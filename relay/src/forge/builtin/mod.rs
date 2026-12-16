@@ -604,9 +604,14 @@ impl Upstream {
         ) {
             (None, None) => None,
             (Some(user), Some(password)) => {
-                if user.contains(':') {
+                if user.is_empty() || user.contains(':') {
                     return Err(unset(format!(
-                        "relay.sidecars.{sidecar}.credentials.{BASIC_USERNAME} has a colon, which HTTP Basic auth cannot carry in a user name"
+                        "relay.sidecars.{sidecar}.credentials.{BASIC_USERNAME} is {}; set the proxy's user name again with sgw var set (nothing was sent)",
+                        if user.is_empty() {
+                            "empty"
+                        } else {
+                            "a name with a colon, which HTTP Basic auth cannot carry"
+                        }
                     )));
                 }
                 use base64::Engine;
@@ -653,7 +658,7 @@ impl Upstream {
             Some(Instance {
                 refused: Some(why), ..
             }) => format!(
-                "{host} asks for HTTP Basic auth (401, WWW-Authenticate: Basic): a proxy in front of the service refused the call before the service read it; {why}. Ask a human to run sgw check"
+                "{host} asks for HTTP Basic auth (401, WWW-Authenticate: Basic): a proxy in front of the service refused the call before the service read it, and this sidecar cannot send Basic auth ({why}). Ask a human to run sgw check"
             ),
             Some(Instance { basic: Some(_), .. }) => format!(
                 "{host} refused the HTTP Basic credentials (401, WWW-Authenticate: Basic): the proxy in front of the service did not take {keys}; ask a human to check them (sgw check) and set them again with sgw var set"
@@ -1004,20 +1009,28 @@ pub fn atlassian_basic_refused(deployment: Option<&str>) -> &'static str {
 
 /// #902: [`Builtin::own_unauthorized`] of Jira and Confluence. A Cloud site is Atlassian's, with
 /// no proxy of the site's in front: every 401 is its own. On Data Center, their own 401 carries
-/// the request id Atlassian answers with (`X-AREQUESTID`) or Seraph's reason
-/// (`X-Seraph-LoginReason`); a proxy in front of them adds neither.
+/// the headers Atlassian answers with (`X-AREQUESTID`, `X-AUSERNAME`, `X-ASEN`) or Seraph's
+/// reason (`X-Seraph-LoginReason`); a proxy in front of them adds none of them.
 pub fn atlassian_own_unauthorized(
     deployment: Option<&str>,
     headers: &reqwest::header::HeaderMap,
 ) -> bool {
     deployment == Some("cloud")
-        || headers.contains_key("x-arequestid")
-        || headers.contains_key("x-seraph-loginreason")
+        || [
+            "x-arequestid",
+            "x-seraph-loginreason",
+            "x-ausername",
+            "x-asen",
+        ]
+        .iter()
+        .any(|h| headers.contains_key(*h))
 }
 
 /// #902: whether a `WWW-Authenticate` value has a Basic challenge among its challenges.
+/// A scheme starts the value or follows a comma outside a quoted string: a `Basic` inside a
+/// parameter (`Bearer realm="a, Basic b"`) is not a challenge.
 fn asks_basic(value: &str) -> bool {
-    value.split(',').any(|c| {
+    let is_basic = |c: &str| {
         let c = c.trim_start();
         match c.get(..5) {
             Some(scheme) if scheme.eq_ignore_ascii_case("basic") => {
@@ -1025,7 +1038,23 @@ fn asks_basic(value: &str) -> bool {
             }
             _ => false,
         }
-    })
+    };
+    let (mut quoted, mut escaped, mut start) = (false, false, 0);
+    for (i, ch) in value.char_indices() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                if is_basic(&value[start..i]) {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    is_basic(&value[start..])
 }
 
 /// #685: what [`Upstream::get_bytes`] answers.
@@ -2149,6 +2178,8 @@ mod tests {
             "Basically",
             "",
             "Négotiate",
+            "Bearer realm=\"a, Basic b\"",
+            "Bearer realm=\"a \\\", Basic b\"",
         ] {
             assert!(!asks_basic(no), "{no}");
         }
@@ -2251,9 +2282,14 @@ mod tests {
             .unwrap_err();
         assert!(e.message.contains("both cannot be sent"), "{}", e.message);
         assert_eq!(seen.lock().unwrap().len(), 1);
-        // only one of the pair, or a colon in the user name: refused before anything is sent
+        // only one of the pair, an empty user name (`Basic Og==`) or a colon in it: refused
+        // before anything is sent
         for bad in [
             BTreeMap::from([(BASIC_USERNAME.to_string(), "u".to_string())]),
+            BTreeMap::from([
+                (BASIC_USERNAME.to_string(), String::new()),
+                (BASIC_PASSWORD.to_string(), String::new()),
+            ]),
             BTreeMap::from([
                 (BASIC_USERNAME.to_string(), "a:b".to_string()),
                 (BASIC_PASSWORD.to_string(), "p".to_string()),
@@ -2292,6 +2328,8 @@ mod tests {
                                 "/own-seraph" => {
                                     b.header("x-seraph-loginreason", "AUTHENTICATED_FAILED")
                                 }
+                                "/own-user" => b.header("x-ausername", "anonymous"),
+                                "/own-asen" => b.header("x-asen", "SEN-0000000"),
                                 _ => b,
                             };
                             Ok::<_, std::convert::Infallible>(
@@ -2322,7 +2360,7 @@ mod tests {
             let e = dc.send(Method::GET, "/proxy", &[], None).await.unwrap_err();
             assert_eq!(e.status, 502, "{}", e.message);
             assert!(
-                e.message.starts_with("svc.example asks for HTTP Basic auth (401, WWW-Authenticate: Basic): a proxy in front of the service refused the call before the service read it; the sidecar sends the Data Center token as a Bearer token in Authorization"),
+                e.message.starts_with("svc.example asks for HTTP Basic auth (401, WWW-Authenticate: Basic): a proxy in front of the service refused the call before the service read it, and this sidecar cannot send Basic auth (the sidecar sends the Data Center token as a Bearer token in Authorization"),
                 "{name}: {}",
                 e.message
             );
@@ -2330,7 +2368,7 @@ mod tests {
                 dc.calls().last().unwrap().detail.as_deref(),
                 Some("WWW-Authenticate: Basic realm=\"Restricted\"")
             );
-            for own in ["/own-id", "/own-seraph"] {
+            for own in ["/own-id", "/own-seraph", "/own-user", "/own-asen"] {
                 let (status, _) = dc.send(Method::GET, own, &[], None).await.unwrap();
                 assert_eq!(status, 401, "{name} {own}");
             }

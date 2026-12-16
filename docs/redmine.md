@@ -119,6 +119,7 @@ sgw var set redmine/basic_password --secret
   the proxy's. `sgw check` and the agent say so (`… asks for HTTP Basic auth (401,
   WWW-Authenticate: Basic): a proxy in front of the service …`, or `… refused the HTTP Basic
   credentials …` when they are wrong), not that the API key was refused.
+- A 401 without `WWW-Authenticate: Basic` is said as Redmine's own (the API key refused).
 - A user name with `:` cannot be sent (Basic auth has no way to carry it).
 
 ## Targets

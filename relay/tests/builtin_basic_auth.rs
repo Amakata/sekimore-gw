@@ -47,6 +47,11 @@ type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
 /// The proxy and Redmine behind it. `guard`: the `Authorization` the proxy takes; `None`, no
 /// proxy in front. Its address, and what it saw.
 async fn site(guard: Option<String>) -> (String, Seen) {
+    site_with(guard, Some("Basic realm=\"Restricted\"")).await
+}
+
+/// [`site`], the proxy's 401 with `challenge` as its `WWW-Authenticate` (none: no header).
+async fn site_with(guard: Option<String>, challenge: Option<&'static str>) -> (String, Seen) {
     let seen: Seen = Arc::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -87,7 +92,7 @@ async fn site(guard: Option<String>) -> (String, Seen) {
                         if guard.as_deref().is_some_and(|g| g != auth) {
                             return answer(
                                 401,
-                                Some("Basic realm=\"Restricted\""),
+                                challenge,
                                 "<html><body>401 Authorization Required</body></html>".into(),
                             );
                         }
@@ -531,5 +536,50 @@ async fn login_names_basic_credentials_without_a_value() {
     assert!(
         stderr.contains("config.yml refers to {redmine/basic_password}, {redmine/basic_username} with no value yet"),
         "{stderr}"
+    );
+}
+
+/// A proxy's 401 without `WWW-Authenticate: Basic` cannot be told from Redmine's own: it is said
+/// as the API key refused, as before #902.
+#[tokio::test]
+async fn a_401_without_a_basic_challenge_is_redmine_s_own() {
+    let (addr, _) = site_with(Some(basic(USER, PASSWORD)), None).await;
+    let dir = tempfile::tempdir().unwrap();
+    serve(dir.path(), "redmine", &addr);
+    let cfg = config(
+        dir.path(),
+        &instance("redmine", "redmine.example.com", false),
+        &["redmine.example.com"],
+        "",
+    );
+    let vals = values("redmine", None);
+    let vals: Vec<(&str, &str)> = vals.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let r = gateway(&cfg, &vals).await;
+    let e = r.sidecars["redmine"]
+        .verify("case-basic")
+        .await
+        .unwrap_err()
+        .message;
+    assert!(e.contains("refused the API key (401)"), "{e}");
+    assert!(!e.contains("HTTP Basic"), "{e}");
+}
+
+/// An optional sidecar whose API key is set and whose Basic credentials are not is not set up,
+/// and `check` names both keys.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_optional_sidecar_without_its_basic_values_is_not_set_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(
+        dir.path(),
+        &instance("redmine", "redmine.example.com", true)
+            .replace("plugin: redmine,", "plugin: redmine, optional: true,"),
+        &["redmine.example.com"],
+        "",
+    );
+    store_with(dir.path(), &[("redmine/api_key", API_KEY)]).await;
+    let (stdout, _) = relay(dir.path(), &cfg, &["check"]).await;
+    assert!(
+        stdout.contains("  sidecar redmine:  not set up — no value for {redmine/basic_password}, {redmine/basic_username}; it is optional and not used until set (sgw var set redmine/basic_password; sgw var set redmine/basic_username)\n"),
+        "{stdout}"
     );
 }

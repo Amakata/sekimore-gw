@@ -358,7 +358,7 @@ A site behind HTTP Basic auth at a proxy is not reached: `credentials.basic_user
 `basic_password` (0.3.6+, [docs/redmine.md](redmine.md#a-site-behind-http-basic-auth)) are refused
 for Confluence, whose own credential takes `Authorization` (a Bearer token on Data Center, Basic
 email and API token on Cloud), the one header a proxy's Basic auth reads. A proxy's 401
-(`WWW-Authenticate: Basic`, without Atlassian's `X-AREQUESTID`) is said as the proxy's, not as a
+(`WWW-Authenticate: Basic`, without Atlassian's `X-AREQUESTID`, `X-AUSERNAME`, `X-ASEN` or `X-Seraph-LoginReason`) is said as the proxy's, not as a
 refused token.
 
 A page's ancestors and labels count only where the target looks at them: trees (`trees`,

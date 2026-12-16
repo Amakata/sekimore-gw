@@ -114,6 +114,7 @@ sgw var set redmine/basic_password --secret
   プロキシのもの。`sgw check` とエージェントはそう伝える（`… asks for HTTP Basic auth (401,
   WWW-Authenticate: Basic): a proxy in front of the service …`、値が違えば
   `… refused the HTTP Basic credentials …`）。API キーが断られたとは言わない。
+- `WWW-Authenticate: Basic` の無い 401 は Redmine 自身のもの（API キーが断られた）として伝える。
 - `:` を含むユーザー名は送れない（Basic 認証では運べない）。
 
 ## ターゲット
