@@ -31,6 +31,8 @@ Redmine のサービスは、0.3.x では動くが**非推奨で 0.4.0 で廃止
          # rate: { per_second: 10, burst: 20 }  # Redmine を呼ぶ速さ（既定値。429 は docs/sidecar-protocol.md）
          credentials:
            api_key: "{redmine/api_key}"
+           # basic_username: "{redmine/basic_username}"  # 0.3.6+: HTTP Basic 認証の奥にあるサイト（後述）
+           # basic_password: "{redmine/basic_password}"
      project:
        permissions:
          redmine:
@@ -80,6 +82,44 @@ Redmine のサービスは、0.3.x では動くが**非推奨で 0.4.0 で廃止
    sgw-agent redmine time summary --target ops --by user,activity --columns week
    sgw-agent redmine time log --target ops --issue 123 --hours 1:30 --activity Development
    ```
+
+## HTTP Basic 認証の奥にあるサイト
+
+0.3.6+（#902）。Redmine の前のリバースプロキシで HTTP Basic 認証をかけているサイトがある。
+それが無い呼び出しは、すべてプロキシの 401 になる。プロキシのユーザー名とパスワードを、API キーと
+同じくシークレットストアへの参照でインスタンスに渡す。2 つそろえて書くか、どちらも書かない。
+
+```yaml
+relay:
+  sidecars:
+    redmine:
+      plugin: redmine
+      host: redmine.example.com
+      credentials:
+        api_key: "{redmine/api_key}"
+        basic_username: "{redmine/basic_username}"
+        basic_password: "{redmine/basic_password}"
+```
+
+```sh
+sgw var set redmine/basic_username
+sgw var set redmine/basic_password --secret
+```
+
+`sgw login` は API キーと同じくこれも尋ねる（`optional: true` のサイドカーなら飛ばせる）。
+
+- そのインスタンスの呼び出しすべてに `Authorization: Basic …` として、`X-Redmine-API-Key` と並べて
+  送る。送り先はその `host` だけ。別のインスタンスや別のホストには送らず、リダイレクトにも送らない
+  （リダイレクトは追わない）。Redmine は API キーを先に読むので、プロキシが `Authorization` を
+  そのまま渡しても、サイドカーがサインインするアカウントは変わらない。
+- インスタンスごとに別の値を持つ。2 つのサイトの `redmine` と `redmine-legacy` なら
+  `{redmine/basic_…}` と `{redmine-legacy/basic_…}`。
+- `WWW-Authenticate` が Basic を求め、Redmine 自身のもの（`realm="Redmine API"`）でない 401 は
+  プロキシのもの。`sgw check` とエージェントはそう伝える（`… asks for HTTP Basic auth (401,
+  WWW-Authenticate: Basic): a proxy in front of the service …`、値が違えば
+  `… refused the HTTP Basic credentials …`）。API キーが断られたとは言わない。
+- `WWW-Authenticate: Basic` の無い 401 は Redmine 自身のもの（API キーが断られた）として伝える。
+- `:` を含むユーザー名は送れない（Basic 認証では運べない）。
 
 ## ターゲット
 
@@ -292,6 +332,19 @@ Redmine が受け付けなかったものはそう伝える。
   ターゲットの外なら、ゲートウェイが何もせずに拒む。
 - 一覧は `subprojects: true` でない限り `subproject_id=!*` で Redmine に問う。返ってきた
   チケットもゲートウェイがターゲット外を落とす。総数は渡さない。続きのあるページは `more: --offset <n>` を返す。ゲートウェイが落とす前の Redmine の答えで判断するので、空のページでも続きがあることがある。`--query` に `|` は使えない（Redmine がそこで値を分ける）。
+- 一覧で得た各チケットを、送ったフィルタに照らし直す（#905）: `--status`（ステータスの id。`open` と
+  `closed` はチケットのステータスに `is_closed` があるときだけ）、`--type`、`--priority`、`--version`、
+  `--label`、`--parent`、`--assignee` と `--author`（`me` は除く。Redmine の `me` はアカウントのグループも
+  含む）、`--due`（Redmine は `<=` をアカウントのタイムゾーンで読むので翌日も取る）、`--since`、`--created-since`。1 件でも合わなければ、その Redmine はそのフィルタを
+  無視している（古いものは `parent_id` を無視する）。絞らない答えを返さず、オプションを挙げて拒否する。
+  代わりに使うもの（`--status all`、日付なら `--sort updated`）を添える。`--query` は照らせない。
+  時刻は RFC 3339 と古い Redmine の `2026/12/01 10:00:00 +0900` を読む。それ以外の形は拒否する。
+- 古い Redmine は `updated_on` / `created_on` の日時を拒否する（422。その項目名を挙げる。日付を挙げない 422 は Redmine の言葉のまま返す）。そのときは日付で問い直し
+  （時刻の 12 時間前の UTC の日付。どのタイムゾーンでも時刻より遅く始まらない）、時刻より前のチケットを
+  除き、`more:` の前の行でそう書く（このページのターゲット内で除いた数も）。どのタイムゾーンで読んでもその日より前の
+  チケットが返れば、Redmine は日付を無視している。拒否する。ページ送りは Redmine の答えの
+  まま。日付も拒否する Redmine では、その言葉と、代わりに使う `--sort updated` を添えて拒否する。
+  ページごとにまず日時で問うので、そうした一覧は 1 ページにつき拒否される問い合わせが 1 回増える。
 - 書き込みは、書く直前にチケットを読み直し、サイドカー自身もターゲットに照らす。
 - 作業時間は、自分のプロジェクトと、チケットに付いたものはそのチケットのプロジェクトでも場所を確かめる。
   ターゲットの外のものは一覧からも、どの合計（summary も）からも除き、id で頼まれても拒み、書かない。

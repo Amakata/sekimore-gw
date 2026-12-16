@@ -240,6 +240,10 @@ database_path: "/data/security_gateway.db"
 #   #                             # its credentials, sgw check warns instead of failing, and a call without
 #   #                             # them is refused as not set up. A credential a sidecar that is not
 #   #                             # optional also names stays required
+#   #   # 0.3.6+ (#902) a Redmine site behind HTTP Basic auth at a proxy: beside api_key, add both
+#   #   #   credentials.basic_username: "{redmine/basic_username}" and basic_password: "{redmine/basic_password}"
+#   #   # (references, per instance; sent to its host only). Refused for Jira and Confluence, whose own
+#   #   # credential takes Authorization. docs/redmine.md
 #   project:
 #     name: case-a
 #     repos:

@@ -32,6 +32,8 @@ what to write instead.
          # rate: { per_second: 10, burst: 20 }  # calls to Redmine (default; 429s: docs/sidecar-protocol.md)
          credentials:
            api_key: "{redmine/api_key}"
+           # basic_username: "{redmine/basic_username}"  # 0.3.6+: a site behind HTTP Basic auth (below)
+           # basic_password: "{redmine/basic_password}"
      project:
        permissions:
          redmine:
@@ -85,6 +87,44 @@ what to write instead.
    sgw-agent redmine time summary --target ops --by user,activity --columns week
    sgw-agent redmine time log --target ops --issue 123 --hours 1:30 --activity Development
    ```
+
+## A site behind HTTP Basic auth
+
+0.3.6+ (#902). Some sites put HTTP Basic auth at a reverse proxy in front of Redmine: every call
+without it gets the proxy's 401. Give the instance the proxy's user name and password, as
+references to the secret store like the API key, both or neither:
+
+```yaml
+relay:
+  sidecars:
+    redmine:
+      plugin: redmine
+      host: redmine.example.com
+      credentials:
+        api_key: "{redmine/api_key}"
+        basic_username: "{redmine/basic_username}"
+        basic_password: "{redmine/basic_password}"
+```
+
+```sh
+sgw var set redmine/basic_username
+sgw var set redmine/basic_password --secret
+```
+
+`sgw login` asks for them as for the API key (skippable on an `optional: true` sidecar).
+
+- They travel as `Authorization: Basic …` on every call of that instance, beside
+  `X-Redmine-API-Key`, to its `host` only: not to another instance or host, and not on a redirect
+  (none is followed). Redmine reads the API key first, so a proxy that passes `Authorization` on
+  does not change who the sidecar signs in as.
+- Each instance has its own: `redmine` and `redmine-legacy` on two sites take
+  `{redmine/basic_…}` and `{redmine-legacy/basic_…}`.
+- A 401 whose `WWW-Authenticate` asks for Basic and is not Redmine's own (`realm="Redmine API"`) is
+  the proxy's. `sgw check` and the agent say so (`… asks for HTTP Basic auth (401,
+  WWW-Authenticate: Basic): a proxy in front of the service …`, or `… refused the HTTP Basic
+  credentials …` when they are wrong), not that the API key was refused.
+- A 401 without `WWW-Authenticate: Basic` is said as Redmine's own (the API key refused).
+- A user name with `:` cannot be sent (Basic auth has no way to carry it).
 
 ## Targets
 
@@ -305,6 +345,23 @@ is read back, and what Redmine did not take is said.
   refuses one outside the target before anything is done.
 - A listing asks Redmine with `subproject_id=!*` unless the target has `subprojects: true`; the
   gateway still drops each issue outside the target. No total is passed on: a page with more behind it says `more: --offset <n>`, judged from what Redmine answered before anything was dropped, so a page can be empty and still have more. `--query` may not hold `|` (Redmine splits a value there).
+- Each issue a listing gets is held to the filters it sent (#905): `--status` (a status's id; `open` and
+  `closed` only where the issue's status says `is_closed`), `--type`, `--priority`, `--version`,
+  `--label`, `--parent`, `--assignee` and `--author` (not `me`: Redmine's `me` takes the account's
+  groups too), `--due` (the day after is taken too: Redmine reads `<=` in the account's zone),
+  `--since` and `--created-since`. One issue that does not match means this
+  Redmine ignores that filter (an older one ignores `parent_id`): the listing is refused, naming the
+  option, rather than answered unfiltered, with what to use instead (`--status all`; for the
+  dates, `--sort updated`). `--query` cannot be checked. A time is read in RFC 3339 or an older
+  Redmine's `2026/12/01 10:00:00 +0900`; any other form is refused.
+- An older Redmine refuses `updated_on` / `created_on` as a date-time (422, naming the field; a
+  422 that names no date is passed on as Redmine said it). The listing then asks
+  again by the day (the UTC day of 12 hours before the time, which starts no later in any zone),
+  leaves out the issues before the time, and says so in a line before `more:`, with how many of this
+  page's issues in the target it left out. An issue from before any zone's reading of that day means
+  Redmine ignored the date: the listing is refused. Paging still follows what Redmine answered. A Redmine that
+  refuses the date as well is refused with its words and `--sort updated` as what to use instead.
+  Each page asks the date-time first again, so such a listing costs one refused request a page.
 - A write reads the issue again and holds it to the target itself just before it writes.
 - A time entry is placed by its own project and, on an issue, by the issue's project too. One
   outside the target is left out of a listing and of every total (the summary's included),

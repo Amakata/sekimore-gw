@@ -808,6 +808,12 @@ The framework (`relay/src/forge/builtin`) gives each kind:
 - `Upstream::plain_http` and `Server::plain_http` (test builds only), for a kind's tests against a
   local mock of its service, through the gateway;
 - the credentials of each call, dropped with it;
+- #902: HTTP Basic auth for a proxy in front of the service: `credentials.basic_username` and
+  `basic_password` (both or neither, on a kind that reaches a host and does not need
+  `Authorization` for its own credential, `Builtin::basic_refused`) are sent by `Upstream` as
+  `Authorization: Basic` on every request, to `host` only. A 401 whose `WWW-Authenticate` asks for
+  Basic and is not the kind's own (`Builtin::own_unauthorized`) is answered as the proxy's, before
+  the kind sees it;
 - an HTTP client for `https://<host>` only, dialed at the gateway's 443 (`--via`), every call
   reported for the audit with its path (no query string). It follows no redirect, not even on the
   host: an item moved elsewhere would come back under the place asked for. A 3xx is returned;

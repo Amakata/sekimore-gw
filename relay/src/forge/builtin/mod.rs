@@ -119,6 +119,16 @@ pub async fn paced_in_order<'a, T>(
 /// The largest upstream answer a built-in reads.
 pub const UPSTREAM_CAP: usize = 16 * 1024 * 1024;
 
+/// #902: the credentials of HTTP Basic auth in front of the service (a reverse proxy), optional
+/// on every built-in that reaches one: `relay.sidecars.<name>.credentials.basic_username` and
+/// `basic_password`, both or neither. The framework sends them, not the kind: on every request
+/// of the call, to the instance's host only ([`Upstream`]).
+pub const BASIC_USERNAME: &str = "basic_username";
+/// #902: see [`BASIC_USERNAME`]
+pub const BASIC_PASSWORD: &str = "basic_password";
+/// #902: both names, as `credentials` may list them
+pub const BASIC_CREDENTIALS: [&str; 2] = [BASIC_PASSWORD, BASIC_USERNAME];
+
 /// One built-in kind.
 #[async_trait::async_trait]
 pub trait Builtin: Send + Sync + 'static {
@@ -143,6 +153,23 @@ pub trait Builtin: Send + Sync + 'static {
     }
     /// The names under `relay.sidecars.<name>.credentials` it needs, for a deployment
     fn credentials(&self, deployment: Option<&str>) -> Vec<&'static str>;
+    /// #902: why [`BASIC_CREDENTIALS`] cannot be set on this deployment: the kind sends its own
+    /// credential in `Authorization`, the header a proxy's Basic auth reads. `None`: they may be
+    fn basic_refused(&self, deployment: Option<&str>) -> Option<&'static str> {
+        let _ = deployment;
+        None
+    }
+    /// #902: a 401 that the service itself answered (its own challenge), not a proxy in front of
+    /// it. A 401 with a `WWW-Authenticate: Basic` challenge that is not the service's own is
+    /// said as the proxy's ([`Upstream`])
+    fn own_unauthorized(
+        &self,
+        deployment: Option<&str>,
+        headers: &reqwest::header::HeaderMap,
+    ) -> bool {
+        let _ = (deployment, headers);
+        false
+    }
     /// #743: the shape of a target's settings, as JSON Schema ([`crate::forge::schema`]),
     /// published in the describe. Its rule ([`Builtin::scope_rule`]) still checks what they mean
     fn target_schema(&self) -> Option<Value> {
@@ -474,6 +501,20 @@ pub struct Upstream {
     started: std::time::Instant,
     /// #718: the sidecar's pace; `None` only in a kind's own tests
     pace: Option<pace::Paced>,
+    /// #902: the instance the calls are for, which tells a proxy's 401 from the service's own
+    instance: Option<Instance>,
+}
+
+/// #902: what [`Upstream`] knows of the instance it calls for.
+struct Instance {
+    /// `relay.sidecars.<name>`, for what a refusal says
+    sidecar: String,
+    kind: &'static dyn Builtin,
+    /// `Authorization: Basic …` of [`BASIC_CREDENTIALS`], when the call carries them
+    basic: Option<reqwest::header::HeaderValue>,
+    /// [`Builtin::basic_refused`] on the instance's deployment
+    refused: Option<&'static str>,
+    deployment: Option<String>,
 }
 
 impl Upstream {
@@ -501,6 +542,7 @@ impl Upstream {
                 scheme: "https",
                 started: std::time::Instant::now(),
                 pace: None,
+                instance: None,
             });
         };
         let mut connect_to: Vec<(String, SocketAddr)> = Vec::new();
@@ -537,6 +579,97 @@ impl Upstream {
             scheme: "https",
             started: std::time::Instant::now(),
             pace: None,
+            instance: None,
+        })
+    }
+
+    /// #902: the calls are for the instance `sidecar` of `kind`. When `credentials` carry
+    /// [`BASIC_CREDENTIALS`], every request sends `Authorization: Basic …` of them, to this
+    /// client's host alone (it dials no other, and follows no redirect). Only one of the two,
+    /// or a user name with a `:` (which Basic auth cannot carry), is refused.
+    pub fn for_instance(
+        mut self,
+        sidecar: &str,
+        kind: &'static dyn Builtin,
+        deployment: Option<&str>,
+        credentials: &BTreeMap<String, String>,
+    ) -> Result<Self, WireError> {
+        let unset = |m: String| WireError {
+            status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            message: m,
+        };
+        let basic = match (
+            credentials.get(BASIC_USERNAME),
+            credentials.get(BASIC_PASSWORD),
+        ) {
+            (None, None) => None,
+            (Some(user), Some(password)) => {
+                if user.is_empty() || user.contains(':') {
+                    return Err(unset(format!(
+                        "relay.sidecars.{sidecar}.credentials.{BASIC_USERNAME} is {}; set the proxy's user name again with sgw var set (nothing was sent)",
+                        if user.is_empty() {
+                            "empty"
+                        } else {
+                            "a name with a colon, which HTTP Basic auth cannot carry"
+                        }
+                    )));
+                }
+                use base64::Engine;
+                let pair = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+                let mut v = reqwest::header::HeaderValue::from_str(&format!("Basic {pair}"))
+                    .map_err(|_| unset("the Basic credentials do not make a header".into()))?;
+                v.set_sensitive(true);
+                Some(v)
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(unset(format!(
+                    "the call carries only one of {BASIC_USERNAME} and {BASIC_PASSWORD}; relay.sidecars.{sidecar}.credentials has to name both"
+                )))
+            }
+        };
+        self.instance = Some(Instance {
+            sidecar: sidecar.to_string(),
+            kind,
+            basic,
+            refused: kind.basic_refused(deployment),
+            deployment: deployment.map(String::from),
+        });
+        Ok(self)
+    }
+
+    /// #902: a 401 from a proxy in front of the service, said as that: its `WWW-Authenticate`
+    /// asks for Basic, and it is not the service's own challenge. `None` for any other answer.
+    fn proxy_refusal(&self, host: &str, headers: &reqwest::header::HeaderMap) -> Option<WireError> {
+        let challenge = headers
+            .get_all(reqwest::header::WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|v| asks_basic(v))?;
+        let i = self.instance.as_ref();
+        if i.is_some_and(|i| i.kind.own_unauthorized(i.deployment.as_deref(), headers)) {
+            return None;
+        }
+        // the challenge (its realm) is the proxy's, for the audit
+        self.note(&format!("WWW-Authenticate: {challenge}"));
+        let sidecar = i.map_or("<name>", |i| i.sidecar.as_str());
+        let keys =
+            format!("relay.sidecars.{sidecar}.credentials.{BASIC_USERNAME} and {BASIC_PASSWORD}");
+        let message = match i {
+            Some(Instance {
+                refused: Some(why), ..
+            }) => format!(
+                "{host} asks for HTTP Basic auth (401, WWW-Authenticate: Basic): a proxy in front of the service refused the call before the service read it, and this sidecar cannot send Basic auth ({why}). Ask a human to run sgw check"
+            ),
+            Some(Instance { basic: Some(_), .. }) => format!(
+                "{host} refused the HTTP Basic credentials (401, WWW-Authenticate: Basic): the proxy in front of the service did not take {keys}; ask a human to check them (sgw check) and set them again with sgw var set"
+            ),
+            _ => format!(
+                "{host} asks for HTTP Basic auth (401, WWW-Authenticate: Basic): a proxy in front of the service refused the call before the service read it; ask a human to set {keys} (sgw check)"
+            ),
+        };
+        Some(WireError {
+            status: StatusCode::BAD_GATEWAY.as_u16(),
+            message,
         })
     }
 
@@ -750,6 +883,19 @@ impl Upstream {
             reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET),
             url,
         );
+        if let Some(basic) = self.instance.as_ref().and_then(|i| i.basic.as_ref()) {
+            // #902: the kind's own credential in the same header would be sent twice, or lost
+            if headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            {
+                return Err(fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("the call sends its own Authorization to {host}, and Basic auth for the proxy takes that header; both cannot be sent"),
+                ));
+            }
+            req = req.header(reqwest::header::AUTHORIZATION, basic.clone());
+        }
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
@@ -783,6 +929,12 @@ impl Upstream {
         };
         let status = resp.status().as_u16();
         self.record(method.as_str(), &logged, status);
+        // #902: a proxy's 401 is not the service's: said as such, whatever the kind would say
+        if status == StatusCode::UNAUTHORIZED.as_u16() {
+            if let Some(e) = self.proxy_refusal(host, resp.headers()) {
+                return Err(e);
+            }
+        }
         // #718: a 429, or the service's rate headers, for the pace
         if let Some((e, detail)) = self
             .pace
@@ -841,6 +993,68 @@ impl Upstream {
     fn take_calls(&self) -> Vec<CallRecord> {
         std::mem::take(&mut *self.calls.lock().unwrap_or_else(|e| e.into_inner()))
     }
+}
+
+/// #902: [`Builtin::basic_refused`] of Jira and Confluence: each sends its own credential in
+/// `Authorization` (a Bearer token on Data Center, Basic email and API token on Cloud), the one
+/// header a proxy's Basic auth reads (a 401 with `WWW-Authenticate` asks for `Authorization`;
+/// `Proxy-Authorization` answers a 407 of a forward proxy, which a reverse proxy does not read).
+pub fn atlassian_basic_refused(deployment: Option<&str>) -> &'static str {
+    if deployment == Some("cloud") {
+        "a Cloud site is Atlassian's, with no proxy of the site's own in front of it, and the sidecar sends the email and API token as Basic auth in Authorization already"
+    } else {
+        "the sidecar sends the Data Center token as a Bearer token in Authorization, the one header the proxy's Basic auth reads too, so both cannot travel together; reach the site by a host the proxy does not guard, or have the proxy let the REST API (/rest/) through"
+    }
+}
+
+/// #902: [`Builtin::own_unauthorized`] of Jira and Confluence. A Cloud site is Atlassian's, with
+/// no proxy of the site's in front: every 401 is its own. On Data Center, their own 401 carries
+/// the headers Atlassian answers with (`X-AREQUESTID`, `X-AUSERNAME`, `X-ASEN`) or Seraph's
+/// reason (`X-Seraph-LoginReason`); a proxy in front of them adds none of them.
+pub fn atlassian_own_unauthorized(
+    deployment: Option<&str>,
+    headers: &reqwest::header::HeaderMap,
+) -> bool {
+    deployment == Some("cloud")
+        || [
+            "x-arequestid",
+            "x-seraph-loginreason",
+            "x-ausername",
+            "x-asen",
+        ]
+        .iter()
+        .any(|h| headers.contains_key(*h))
+}
+
+/// #902: whether a `WWW-Authenticate` value has a Basic challenge among its challenges.
+/// A scheme starts the value or follows a comma outside a quoted string: a `Basic` inside a
+/// parameter (`Bearer realm="a, Basic b"`) is not a challenge.
+fn asks_basic(value: &str) -> bool {
+    let is_basic = |c: &str| {
+        let c = c.trim_start();
+        match c.get(..5) {
+            Some(scheme) if scheme.eq_ignore_ascii_case("basic") => {
+                c[5..].chars().next().is_none_or(char::is_whitespace)
+            }
+            _ => false,
+        }
+    };
+    let (mut quoted, mut escaped, mut start) = (false, false, 0);
+    for (i, ch) in value.char_indices() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                if is_basic(&value[start..i]) {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    is_basic(&value[start..])
 }
 
 /// #685: what [`Upstream::get_bytes`] answers.
@@ -943,30 +1157,49 @@ pub fn config_schema(b: &dyn Builtin) -> Value {
             "burst": {"type": "integer", "minimum": 1, "maximum": 10000}
         }}),
     );
-    let creds = |names: Vec<&str>| {
-        let p: Map<String, Value> = names
-            .iter()
-            .map(|n| {
-                (
-                    n.to_string(),
-                    serde_json::json!({"type": "string", "x-sekimore-secret": true}),
-                )
-            })
-            .collect();
-        serde_json::json!({"type": "object", "additionalProperties": false,
-            "required": names, "properties": p})
+    // #902: Basic auth for a proxy in front of the service, optional where the kind allows it
+    let basic = |d: Option<&str>| b.needs_host() && b.basic_refused(d).is_none();
+    let creds = |names: Vec<&str>, d: Option<&str>| {
+        let secret = || serde_json::json!({"type": "string", "x-sekimore-secret": true});
+        let mut p: Map<String, Value> = names.iter().map(|n| (n.to_string(), secret())).collect();
+        if basic(d) {
+            for n in BASIC_CREDENTIALS {
+                p.insert(n.to_string(), secret());
+            }
+        }
+        let mut s = serde_json::json!({"type": "object", "additionalProperties": false,
+            "required": names, "properties": p});
+        if basic(d) {
+            // both or neither
+            let one_needs = |a: &str, b: &str| {
+                serde_json::json!({
+                    "if": {"required": [a], "additionalProperties": true},
+                    "then": {"required": [b], "additionalProperties": true}})
+            };
+            s["allOf"] = serde_json::json!([
+                one_needs(BASIC_USERNAME, BASIC_PASSWORD),
+                one_needs(BASIC_PASSWORD, BASIC_USERNAME)
+            ]);
+        }
+        s
     };
     let mut all = Vec::new();
     if deployments.is_empty() {
         let names = b.credentials(None);
-        if !names.is_empty() {
-            props.insert("credentials".into(), creds(names));
+        if !names.is_empty() || basic(None) {
+            props.insert("credentials".into(), creds(names, None));
             required.push("credentials");
         }
     } else {
         let mut every: Vec<&str> = deployments
             .iter()
-            .flat_map(|d| b.credentials(Some(d)))
+            .flat_map(|d| {
+                let mut n = b.credentials(Some(d));
+                if basic(Some(d)) {
+                    n.extend(BASIC_CREDENTIALS);
+                }
+                n
+            })
             .collect();
         every.sort_unstable();
         every.dedup();
@@ -983,7 +1216,7 @@ pub fn config_schema(b: &dyn Builtin) -> Value {
                 "if": {"required": ["deployment"], "additionalProperties": true,
                     "properties": {"deployment": {"const": d}}},
                 "then": {"additionalProperties": true,
-                    "properties": {"credentials": creds(b.credentials(Some(d)))}}
+                    "properties": {"credentials": creds(b.credentials(Some(d)), Some(d))}}
             }));
         }
     }
@@ -1201,7 +1434,20 @@ impl Server {
             upstream
         };
         self.pace.configure(service.rate);
-        let upstream = upstream.paced(self.pace.clone());
+        let upstream = match upstream.paced(self.pace.clone()).for_instance(
+            &self.name,
+            self.kind,
+            service.deployment.as_deref(),
+            &r.credentials,
+        ) {
+            Ok(u) => u,
+            Err(e) => {
+                return CommandReply {
+                    error: Some(e),
+                    ..CommandReply::default()
+                }
+            }
+        };
         // `/verify` is about the sidecar, not a command: it names none and no target
         let wants_target = if at == Endpoint::Verify {
             false
@@ -1913,5 +2159,222 @@ mod tests {
         let e = u.send(Method::GET, "/200", &[], None).await.unwrap_err();
         assert_eq!(e.status, 502, "{}", e.message);
         assert!(e.message.contains("not JSON"), "{}", e.message);
+    }
+
+    /// #902: a Basic challenge among a `WWW-Authenticate`'s challenges, in any case.
+    #[test]
+    fn a_basic_challenge_is_found_among_others() {
+        for yes in [
+            "Basic realm=\"Restricted\"",
+            "basic",
+            "Bearer realm=\"x\", Basic realm=\"y\"",
+            "BASIC  realm=x",
+        ] {
+            assert!(asks_basic(yes), "{yes}");
+        }
+        for no in [
+            "Bearer realm=\"x\"",
+            "OAuth realm=\"x\"",
+            "Basically",
+            "",
+            "Négotiate",
+            "Bearer realm=\"a, Basic b\"",
+            "Bearer realm=\"a \\\", Basic b\"",
+        ] {
+            assert!(!asks_basic(no), "{no}");
+        }
+    }
+
+    /// #902: the schema a kind publishes takes Basic auth where the kind can send it, as a pair,
+    /// and only there.
+    #[test]
+    fn the_schema_takes_basic_auth_as_a_pair_where_the_kind_can_send_it() {
+        let s = config_schema(&redmine::Redmine);
+        crate::forge::schema::check(&s).unwrap();
+        let with = |creds: Value| {
+            crate::forge::schema::validate(
+                &s,
+                &serde_json::json!({"host": "redmine.example.com", "credentials": creds}),
+            )
+        };
+        assert!(with(serde_json::json!({"api_key": "{k}"})).is_ok());
+        assert!(with(
+            serde_json::json!({"api_key": "{k}", "basic_username": "{u}", "basic_password": "{p}"})
+        )
+        .is_ok());
+        assert!(with(serde_json::json!({"api_key": "{k}", "basic_username": "{u}"})).is_err());
+        assert!(with(serde_json::json!({"api_key": "{k}", "basic_password": "{p}"})).is_err());
+        for b in [&jira::Jira as &dyn Builtin, &confluence::Confluence] {
+            let s = config_schema(b);
+            crate::forge::schema::check(&s).unwrap();
+            assert!(!s.to_string().contains(BASIC_USERNAME), "{s}");
+        }
+    }
+
+    /// #902: the Basic credentials go to the instance's host and nowhere else: not on a redirect
+    /// (which is not followed), and never with the kind's own `Authorization`.
+    #[tokio::test]
+    async fn basic_auth_goes_to_the_host_only() {
+        let seen: Arc<Mutex<Vec<(u16, String)>>> = Arc::default();
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_addr = other.local_addr().unwrap();
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site_addr = site.local_addr().unwrap();
+        for (listener, port) in [(other, other_addr.port()), (site, site_addr.port())] {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let seen = seen.clone();
+                    tokio::spawn(async move {
+                        let svc = hyper::service::service_fn(
+                            move |req: Request<hyper::body::Incoming>| {
+                                let seen = seen.clone();
+                                async move {
+                                    let auth = req
+                                        .headers()
+                                        .get("authorization")
+                                        .and_then(|h| h.to_str().ok())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    seen.lock().unwrap().push((port, auth));
+                                    let r = Response::builder()
+                                        .status(StatusCode::FOUND)
+                                        .header(
+                                            "location",
+                                            format!("http://127.0.0.1:{}/x", other_addr.port()),
+                                        )
+                                        .body(Full::new(Bytes::new()));
+                                    Ok::<_, std::convert::Infallible>(r.unwrap())
+                                }
+                            },
+                        );
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            });
+        }
+        let creds = BTreeMap::from([
+            (BASIC_USERNAME.to_string(), "u".to_string()),
+            (BASIC_PASSWORD.to_string(), "p".to_string()),
+        ]);
+        let u = Upstream::new(Some("svc.example"), None, Some(&site_addr.to_string()))
+            .await
+            .unwrap()
+            .plain_http()
+            .for_instance("redmine", &redmine::Redmine, None, &creds)
+            .unwrap();
+        let (status, _) = u.send(Method::GET, "/moved", &[], None).await.unwrap();
+        assert_eq!(status, 302);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(site_addr.port(), "Basic dTpw".to_string())],
+            "the site alone, with its Basic credentials"
+        );
+        // the kind's own Authorization with Basic set: refused, nothing sent
+        let e = u
+            .send(Method::GET, "/x", &[("Authorization", "Bearer t")], None)
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("both cannot be sent"), "{}", e.message);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // only one of the pair, an empty user name (`Basic Og==`) or a colon in it: refused
+        // before anything is sent
+        for bad in [
+            BTreeMap::from([(BASIC_USERNAME.to_string(), "u".to_string())]),
+            BTreeMap::from([
+                (BASIC_USERNAME.to_string(), String::new()),
+                (BASIC_PASSWORD.to_string(), String::new()),
+            ]),
+            BTreeMap::from([
+                (BASIC_USERNAME.to_string(), "a:b".to_string()),
+                (BASIC_PASSWORD.to_string(), "p".to_string()),
+            ]),
+        ] {
+            let u = Upstream::new(Some("svc.example"), None, None)
+                .await
+                .unwrap();
+            assert!(u
+                .for_instance("redmine", &redmine::Redmine, None, &bad)
+                .is_err());
+        }
+    }
+
+    /// #902: Jira and Confluence on Data Center: a proxy's 401 (a Basic challenge, no Atlassian
+    /// header) is said as the proxy's, with why the kind cannot send Basic auth; their own 401
+    /// (with `X-AREQUESTID` or `X-Seraph-LoginReason`) goes to the kind, as does every 401 on
+    /// Cloud. The header shapes are as remembered of Atlassian, to be confirmed on a real site.
+    #[tokio::test]
+    async fn an_atlassian_401_is_told_from_a_proxy_s() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(
+                        |req: Request<hyper::body::Incoming>| async move {
+                            let b = Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .header("www-authenticate", "Basic realm=\"Restricted\"");
+                            let b = match req.uri().path() {
+                                "/own-id" => b.header("x-arequestid", "1x2x3"),
+                                "/own-seraph" => {
+                                    b.header("x-seraph-loginreason", "AUTHENTICATED_FAILED")
+                                }
+                                "/own-user" => b.header("x-ausername", "anonymous"),
+                                "/own-asen" => b.header("x-asen", "SEN-0000000"),
+                                _ => b,
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                b.body(Full::new(Bytes::from_static(b"<html>401</html>")))
+                                    .unwrap(),
+                            )
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        for (name, kind) in [
+            ("jira", &jira::Jira as &'static dyn Builtin),
+            ("confluence", &confluence::Confluence),
+        ] {
+            let up = |d: &'static str| async move {
+                Upstream::new(Some("svc.example"), None, Some(&addr.to_string()))
+                    .await
+                    .unwrap()
+                    .plain_http()
+                    .for_instance(name, kind, Some(d), &BTreeMap::new())
+                    .unwrap()
+            };
+            let dc = up("datacenter").await;
+            let e = dc.send(Method::GET, "/proxy", &[], None).await.unwrap_err();
+            assert_eq!(e.status, 502, "{}", e.message);
+            assert!(
+                e.message.starts_with("svc.example asks for HTTP Basic auth (401, WWW-Authenticate: Basic): a proxy in front of the service refused the call before the service read it, and this sidecar cannot send Basic auth (the sidecar sends the Data Center token as a Bearer token in Authorization"),
+                "{name}: {}",
+                e.message
+            );
+            assert_eq!(
+                dc.calls().last().unwrap().detail.as_deref(),
+                Some("WWW-Authenticate: Basic realm=\"Restricted\"")
+            );
+            for own in ["/own-id", "/own-seraph", "/own-user", "/own-asen"] {
+                let (status, _) = dc.send(Method::GET, own, &[], None).await.unwrap();
+                assert_eq!(status, 401, "{name} {own}");
+            }
+            let cloud = up("cloud").await;
+            let (status, _) = cloud.send(Method::GET, "/proxy", &[], None).await.unwrap();
+            assert_eq!(status, 401, "{name}: a Cloud 401 is the kind's");
+        }
     }
 }
