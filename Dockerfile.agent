@@ -1,6 +1,6 @@
 # The example agent of docker-compose.yml: what agent-setup.sh needs, on the same Debian as the
 # gateway image (it was python:3.14-slim, for no reason of its own, until #571).
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 # The same pinned Debian snapshot as the gateway image — see the comment there for why naming
 # versions alone is not enough, and for the two passes (the base image has no CA certificates
